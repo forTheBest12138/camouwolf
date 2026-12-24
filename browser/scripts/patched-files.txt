@@ -82,6 +82,8 @@ third_party/blink/renderer/platform/fonts/font_fallback_list.cc
 
 # --- the platform UI font (system-ui + the CSS2 keywords) --------------------
 third_party/blink/renderer/platform/fonts/font_cache.cc
+third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
 third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
 
 # --- the product name --------------------------------------------------------
@@ -164,7 +166,7 @@ third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
 third_party/blink/renderer/modules/battery/battery_dispatcher.cc
 
 # --- speech synthesis engine -----------------------------------------------
-content/browser/speech/tts_linux.cc
+content/browser/speech/tts_platform_impl.cc
 
 # --- protocol input (wheel ticks, drag buttons) ------------------------------
 content/browser/devtools/protocol/input_handler.cc

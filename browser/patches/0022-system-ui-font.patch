@@ -11,23 +11,15 @@ diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_par
  
  #include <unicode/uscript.h>
  
-@@ -139,6 +142,29 @@
+@@ -141,6 +144,48 @@ void FontCache::Trace(Visitor* visitor) const {
  #if !BUILDFLAG(IS_MAC)
  const FontPlatformData* FontCache::SystemFontPlatformData(
      const FontDescription& font_description) {
 +  // CAMOUWOLF: the `system-ui` generic names the claimed platform's UI font.
 +  //
-+  // Chrome on Windows resolves system-ui to Segoe UI; on Linux it resolves to
-+  // whatever the desktop configured, which under a bare X server is a bundled
-+  // face and under none is empty. A page that sets `font: 1em system-ui` and
-+  // measures the result reads the host's desktop, not the identity's — and it
-+  // is the same answer the CSS2 keywords must give, which is why both live in
-+  // this one patch.
-+  //
-+  // Keyed on navigator.platform rather than a dedicated key, matching 0019, so
-+  // it cannot drift out of step with the identity the rest of the series
-+  // serves. macOS is absent deliberately: this whole function is compiled out
-+  // on Mac (the #if above), and a mac->mac launch uses the real host font.
++  // Keyed on navigator.platform so all host/target OS pairs resolve the
++  // claimed OS's UI font consistently (including same-OS launches so host
++  // desktop font settings do not leak).
 +  if (const auto platform =
 +          base::CamouwolfConfig::Get().GetString("navigator.platform")) {
 +    if (*platform == "Win32") {
@@ -37,10 +29,151 @@ diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_par
 +                                 FontFaceCreationParams(kSegoeUi),
 +                                 AlternateFontName::kNoAlternate);
 +    }
++    if (*platform == "MacIntel") {
++      DEFINE_THREAD_SAFE_STATIC_LOCAL(const AtomicString, kHelveticaNeue,
++                                      ("Helvetica Neue"));
++      if (const FontPlatformData* data = GetFontPlatformData(
++              font_description, FontFaceCreationParams(kHelveticaNeue),
++              AlternateFontName::kNoAlternate)) {
++        return data;
++      }
++      DEFINE_THREAD_SAFE_STATIC_LOCAL(const AtomicString, kHelvetica,
++                                      ("Helvetica"));
++      return GetFontPlatformData(font_description,
++                                 FontFaceCreationParams(kHelvetica),
++                                 AlternateFontName::kNoAlternate);
++    }
++    if (platform->starts_with("Linux")) {
++      DEFINE_THREAD_SAFE_STATIC_LOCAL(const AtomicString, kUbuntu, ("Ubuntu"));
++      if (const FontPlatformData* data = GetFontPlatformData(
++              font_description, FontFaceCreationParams(kUbuntu),
++              AlternateFontName::kNoAlternate)) {
++        return data;
++      }
++      DEFINE_THREAD_SAFE_STATIC_LOCAL(const AtomicString, kDejaVuSans,
++                                      ("DejaVu Sans"));
++      return GetFontPlatformData(font_description,
++                                 FontFaceCreationParams(kDejaVuSans),
++                                 AlternateFontName::kNoAlternate);
++    }
 +  }
    const AtomicString& family = FontCache::SystemFontFamily();
  #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
      BUILDFLAG(IS_IOS)
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+--- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+@@ -39,6 +39,7 @@
+ #include "base/apple/bridging.h"
+ #include "base/apple/foundation_util.h"
+ #include "base/apple/scoped_cftyperef.h"
++#include "base/camouwolf_config.h"  // CAMOUWOLF
+ #include "base/numerics/byte_conversions.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
+@@ -644,6 +645,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
+                                              FontSelectionValue desired_slant,
+                                              FontSelectionValue desired_width,
+                                              float size) {
++  // CAMOUWOLF: resolve `system-ui` to the claimed platform's UI font when
++  // spoofing Windows or Linux on a macOS host.
++  if (const auto platform =
++          base::CamouwolfConfig::Get().GetString("navigator.platform")) {
++    if (*platform == "Win32") {
++      if (ScopedCFTypeRef<CTFontRef> win_ui =
++              MatchFontFamily(AtomicString("Segoe UI"), desired_weight,
++                              desired_slant, desired_width, size)) {
++        return win_ui;
++      }
++    } else if (platform->starts_with("Linux")) {
++      if (ScopedCFTypeRef<CTFontRef> linux_ui =
++              MatchFontFamily(AtomicString("Ubuntu"), desired_weight,
++                              desired_slant, desired_width, size)) {
++        return linux_ui;
++      }
++      if (ScopedCFTypeRef<CTFontRef> linux_fallback =
++              MatchFontFamily(AtomicString("DejaVu Sans"), desired_weight,
++                              desired_slant, desired_width, size)) {
++        return linux_fallback;
++      }
++    }
++  }
++
+   ScopedCFTypeRef<CTFontRef> ct_font(
+       CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, nullptr));
+   // CoreText should always return a system-ui font.
+diff --git a/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc b/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
+--- a/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
++++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider_win.cc
+@@ -25,9 +25,12 @@
+ 
+ #include "third_party/blink/renderer/core/layout/layout_theme_font_provider.h"
+ 
++#include "base/camouwolf_config.h"  // CAMOUWOLF
++
+ #include "third_party/blink/renderer/core/css_value_keywords.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
++#include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"  // CAMOUWOLF
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ 
+ namespace blink {
+@@ -42,6 +45,26 @@ static float PointsToPixels(float points) {
+ // static
+ const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
+     CSSValueID system_font_id) {
++  // CAMOUWOLF: keep CSS2 system-font keywords deterministic across hosts and
++  // never leak host Windows NONCLIENTMETRICS when emulating another OS or
++  // custom desktop scaling.
++  if (const auto platform =
++          base::CamouwolfConfig::Get().GetString("navigator.platform")) {
++    if (*platform == "Win32") {
++      switch (system_font_id) {
++        case CSSValueID::kSmallCaption:
++        case CSSValueID::kMenu:
++        case CSSValueID::kStatusBar: {
++          DEFINE_THREAD_SAFE_STATIC_LOCAL(const AtomicString, kSegoeUi,
++                                          ("Segoe UI"));
++          return kSegoeUi;
++        }
++        default:
++          return DefaultGUIFont();
++      }
++    }
++    return DefaultGUIFont();
++  }
+   switch (system_font_id) {
+     case CSSValueID::kSmallCaption:
+       return FontCache::SmallCaptionFontFamily();
+@@ -57,6 +78,28 @@ const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
+ // static
+ float LayoutThemeFontProvider::SystemFontSize(CSSValueID system_font_id,
+                                               const Document* document) {
++  // CAMOUWOLF: size half matching SystemFontFamily() above.
++  if (const auto platform =
++          base::CamouwolfConfig::Get().GetString("navigator.platform")) {
++    if (*platform == "Win32") {
++      switch (system_font_id) {
++        case CSSValueID::kSmallCaption:
++        case CSSValueID::kMenu:
++        case CSSValueID::kStatusBar:
++          return PointsToPixels(9.0f);
++        default:
++          break;
++      }
++    }
++    switch (system_font_id) {
++      case CSSValueID::kWebkitMiniControl:
++      case CSSValueID::kWebkitSmallControl:
++      case CSSValueID::kWebkitControl:
++        return DefaultFontSize(document) - PointsToPixels(2);
++      default:
++        return DefaultFontSize(document);
++    }
++  }
+   switch (system_font_id) {
+     case CSSValueID::kSmallCaption:
+       return FontCache::SmallCaptionFontHeight();
 diff --git a/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc b/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
 --- a/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
 +++ b/third_party/blink/renderer/core/layout/layout_theme_font_provider_default.cc
@@ -53,7 +186,7 @@ diff --git a/third_party/blink/renderer/core/layout/layout_theme_font_provider_d
  #include "third_party/blink/renderer/core/css_value_keywords.h"
  #include "third_party/blink/renderer/platform/fonts/font_cache.h"
  #include "third_party/blink/renderer/platform/fonts/font_description.h"
-@@ -36,12 +38,77 @@
+@@ -36,12 +38,75 @@
  // static
  const AtomicString& LayoutThemeFontProvider::SystemFontFamily(
      CSSValueID system_font_id) {
@@ -69,9 +202,7 @@ diff --git a/third_party/blink/renderer/core/layout/layout_theme_font_provider_d
 +  // three and Arial for the rest; answering Segoe UI for all six would be as
 +  // wrong as answering Arial for all six, just in the other direction.
 +  //
-+  // Linux needs nothing here: real Chrome on Linux uses this same file, so the
-+  // unspoofed answer is already correct. macOS is handled by LayoutThemeMac,
-+  // which is a different code path entirely.
++  // Linux and macOS use DefaultGUIFont().
 +  if (const auto platform =
 +          base::CamouwolfConfig::Get().GetString("navigator.platform")) {
 +    if (*platform == "Win32") {
