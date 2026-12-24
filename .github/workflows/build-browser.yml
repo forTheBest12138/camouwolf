@@ -137,7 +137,9 @@ jobs:
       && (needs.lookup.result == 'success' || needs.lookup.result == 'skipped') && needs.lookup.outputs.run == ''
     # The hosted image whose Visual Studio, or whose Xcode, has the SDK the
     # pinned Chromium asks for; the pack scripts check that.
-    runs-on: ${{ inputs.target == 'windows' && 'windows-2025-vs2026' || 'macos-26' }}
+    # Use macos-26-intel for macOS SDK packing (separate pool from overloaded
+    # macos-26 arm64 runners; MacOSX.sdk is universal).
+    runs-on: ${{ inputs.target == 'windows' && 'windows-2025-vs2026' || 'macos-26-intel' }}
     permissions:
       contents: read
     steps:
