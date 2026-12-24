@@ -437,7 +437,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h b/
 diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
 --- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
 +++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
-@@ -34,13 +34,20 @@
+@@ -34,13 +34,21 @@
  #import <Foundation/Foundation.h>
  #import <math.h>
 +#include <os/lock.h>
@@ -456,9 +456,10 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
  #include "base/camouwolf_config.h"  // CAMOUWOLF
 +#include "base/no_destructor.h"
  #include "base/numerics/byte_conversions.h"
++#include "third_party/blink/renderer/platform/allow_discouraged_type.h"
  #include "third_party/blink/renderer/platform/fonts/font_cache.h"
  #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
-@@ -548,10 +553,423 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
+@@ -548,10 +553,426 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
    return nullptr;
  }
  
@@ -839,9 +840,12 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +
 +  bool enabled_ = false;
 +  std::string target_os_;
-+  std::vector<Face> faces_;
-+  std::unordered_map<std::string, std::vector<size_t>> family_map_;
-+  std::unordered_map<std::string, size_t> unique_map_;
++  std::vector<Face> faces_
++      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
++  std::unordered_map<std::string, std::vector<size_t>> family_map_
++      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
++  std::unordered_map<std::string, size_t> unique_map_
++      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
 +};
 +
  }  // namespace
