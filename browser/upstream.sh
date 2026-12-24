@@ -17,3 +17,6 @@ release=2
 # Milestone, derived — used for the UA major, UA-CH brand list, and the preset
 # retarget. Keep in sync with `version`.
 milestone=158
+
+# Emulate official Google Chrome brand list & product voices in version.json.
+product=chrome

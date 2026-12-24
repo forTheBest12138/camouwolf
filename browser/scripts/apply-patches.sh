@@ -90,7 +90,11 @@ done
 # README.md is excluded from the walk because it is documentation for the
 # branding tree, and chrome/app/theme/README.md is a real upstream file it would
 # otherwise clobber.
+#
+# Sailchrome keeps upstream Chromium icons by default; set
+# SAILCHROME_CUSTOM_BRANDING=1 to overlay browser/branding/ wolf art.
 echo "--> branding"
+if [ "${SAILCHROME_CUSTOM_BRANDING:-0}" = "1" ]; then
 BRANDING_NEW_PATHS="
 default_200_percent/chromium/linux/product_logo_16.png
 default_200_percent/chromium/linux/product_logo_32.png
@@ -110,6 +114,9 @@ while IFS= read -r -d '' src; do
   branded=$((branded + 1))
 done < <(find "$REPO/browser/branding" -type f ! -name README.md -print0)
 echo "    $branded branding files installed"
+else
+  echo "    keeping standard upstream Chromium icons"
+fi
 
 # 3. patch series
 echo "--> patches"

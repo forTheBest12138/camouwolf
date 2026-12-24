@@ -9,7 +9,24 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
  #include "base/feature_list.h"
  #include "base/logging.h"
  #include "base/no_destructor.h"
-@@ -483,6 +484,20 @@
+@@ -162,6 +163,16 @@
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
+ #endif
++  // CAMOUWOLF: emit Google Chrome's real 3-entry brand list ("Google Chrome" +
++  // "Chromium" + GREASE in Chrome's official seed-permuted order) whenever an
++  // identity is active, instead of a 2-entry public Chromium build. An explicit
++  // `userAgentData.brand` string overrides it (empty string reverts to Chromium).
++  const base::CamouwolfConfig& kcfg_brand = base::CamouwolfConfig::Get();
++  if (const auto custom_brand = kcfg_brand.GetString("userAgentData.brand")) {
++    brand = custom_brand->empty() ? std::nullopt : custom_brand;
++  } else if (kcfg_brand.IsActive()) {
++    brand = "Google Chrome";
++  }
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+@@ -483,6 +494,20 @@
  }
  
  std::string GetUserAgent() {
@@ -30,7 +47,7 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
    std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
    if (custom_ua.has_value()) {
      return custom_ua.value();
-@@ -601,6 +616,12 @@
+@@ -601,6 +626,12 @@
  }
  
  std::string GetPlatformForUAMetadata() {
@@ -43,7 +60,7 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
  #if BUILDFLAG(IS_ANDROID)
    if (base::android::device_info::is_desktop() ||
        base::android::device_info::is_xr()) {
-@@ -640,6 +661,17 @@
+@@ -640,6 +671,17 @@
        GetUserAgentBrandMajorVersionListInternal(std::nullopt);
    metadata.mobile = GetMobileBitForUAMetadata();
    metadata.platform = GetPlatformForUAMetadata();
@@ -61,7 +78,7 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
  
    // For users providing a valid user-agent override via the command line:
    // If kUACHOverrideBlank is enabled, set user-agent metadata with the
-@@ -668,6 +700,44 @@
+@@ -668,6 +710,44 @@
    metadata.bitness = GetCpuBitness();
    metadata.wow64 = IsWoW64();
    metadata.platform_version = GetPlatformVersion();
