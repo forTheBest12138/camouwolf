@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Dict, List, NamedTuple, Optional
 
@@ -78,7 +79,8 @@ def require_enabled(os_name: str, arch: str = "x86_64") -> Target:
 def archive_name(target: Target) -> str:
     """The archive scripts/release-camouwolf.sh writes into browser/dist/."""
     up = read_upstream_sh()
-    return f"camouwolf-{up['version']}-{up['release']}-{target.archive_suffix}.zip"
+    ext = "tar.gz" if os.environ.get("SAILCHROME_R2_PACKAGE") == "1" else "zip"
+    return f"sailchrome-{up['version']}-{up['release']}-{target.archive_suffix}.{ext}"
 
 
 def main(argv: Optional[List[str]] = None) -> int:

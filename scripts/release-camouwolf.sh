@@ -35,7 +35,7 @@ BUILD_DIR="${CAMOUWOLF_BUILD_DIR:-$ROOT/.camouwolf-build}"
 SRC="$BUILD_DIR/chromium/src"
 OUT="$SRC/out/${CAMOUWOLF_OUT:-Camouwolf}"
 DIST="$ROOT/browser/dist"
-PREFIX="camouwolf-${version}-${release}"
+PREFIX="sailchrome-${version}-${release}"
 
 # One tag for every platform in a release. Deriving it per-invocation from the
 # local date splits a multi-platform release across two tags when the builds
@@ -46,7 +46,17 @@ TAG="${CAMOUWOLF_RELEASE_TAG:-v${version}-$(date +%Y%m%d)}"
 # OS_ARCH_MATRIX (ci/targets.py archive_name).
 case "$TARGET" in
   linux)   OS_SHORT=lin; BIN="$OUT/chrome" ;;
-  macos)   OS_SHORT=mac; BIN="$OUT/Camouwolf.app/Contents/MacOS/Camouwolf" ;;
+  macos)
+    OS_SHORT=mac
+    if [ -d "$OUT/Sailchrome.app" ]; then
+      MAC_APP_SRC="$OUT/Sailchrome.app"
+      MAC_BIN_NAME="Sailchrome"
+    else
+      MAC_APP_SRC="$OUT/Camouwolf.app"
+      MAC_BIN_NAME="Camouwolf"
+    fi
+    BIN="$MAC_APP_SRC/Contents/MacOS/$MAC_BIN_NAME"
+    ;;
   windows) OS_SHORT=win; BIN="$OUT/chrome.exe" ;;
   *) echo "unknown target: $TARGET" >&2; exit 2 ;;
 esac
@@ -54,7 +64,12 @@ case "$ARCH" in
   x86_64|arm64|i686) ;;
   *) echo "unknown arch: $ARCH" >&2; exit 2 ;;
 esac
-ARCHIVE="${PREFIX}-${OS_SHORT}.${ARCH}.zip"
+R2_PACKAGE="${SAILCHROME_R2_PACKAGE:-0}"
+if [ "$R2_PACKAGE" = "1" ]; then
+  ARCHIVE="${PREFIX}-${OS_SHORT}.${ARCH}.tar.gz"
+else
+  ARCHIVE="${PREFIX}-${OS_SHORT}.${ARCH}.zip"
+fi
 
 echo "==> Camouwolf $release on Chromium $version | target=$TARGET $ARCH | tag=$TAG"
 
@@ -90,7 +105,7 @@ mkdir -p "$PKG"
 case "$TARGET" in
   linux|windows)
     RES="$PKG"
-    EXE=camouwolf; [ "$TARGET" = windows ] && EXE=camouwolf.exe
+    EXE=sailchrome; [ "$TARGET" = windows ] && EXE=sailchrome.exe
     cp "$BIN" "$PKG/$EXE"
     # Windows: chrome.exe loads chrome.dll and chrome_elf.dll from its own
     # directory, and its manifest names the <version>.manifest beside it.
@@ -107,20 +122,21 @@ case "$TARGET" in
     [ -d "$OUT/WidevineCdm" ] && cp -a "$OUT/WidevineCdm" "$PKG/"
     ;;
   macos)
-    # The bundle as built, with its executable renamed in Info.plist too: the
-    # framework, helpers and resources are found relative to the bundle.
-    cp -a "$OUT/Camouwolf.app" "$PKG/Camouwolf.app"
-    mv "$PKG/Camouwolf.app/Contents/MacOS/Camouwolf" "$PKG/Camouwolf.app/Contents/MacOS/camouwolf"
-    python3 - "$PKG/Camouwolf.app/Contents/Info.plist" <<'PY'
+    # The bundle as built, renamed to Sailchrome.app with its executable renamed
+    # to `sailchrome` in Info.plist too: the framework, helpers and resources are
+    # found relative to the bundle.
+    cp -a "$MAC_APP_SRC" "$PKG/Sailchrome.app"
+    mv "$PKG/Sailchrome.app/Contents/MacOS/$MAC_BIN_NAME" "$PKG/Sailchrome.app/Contents/MacOS/sailchrome"
+    python3 - "$PKG/Sailchrome.app/Contents/Info.plist" <<'PY'
 import plistlib, sys
 path = sys.argv[1]
 with open(path, "rb") as fh:
     info = plistlib.load(fh)
-info["CFBundleExecutable"] = "camouwolf"
+info["CFBundleExecutable"] = "sailchrome"
 with open(path, "wb") as fh:
     plistlib.dump(info, fh)
 PY
-    RES="$PKG/Camouwolf.app/Contents/Resources"
+    RES="$PKG/Sailchrome.app/Contents/Resources"
     ;;
 esac
 
@@ -150,20 +166,28 @@ if [ "$TARGET" = linux ]; then
   chmod +x "$PKG/linux-desktop/install-desktop.sh"
 fi
 
-# Font bundle + fontconfig. Required: the launcher claims fonts on the
-# understanding that this exact bundle ships beside the binary, so a package
-# without it would claim fonts it cannot render.
-if ! python3 "$ROOT/browser/scripts/fetch-fonts.py" --check; then
-  echo "!! browser/bundle/fonts/ is not the pinned font bundle."
-  echo "   Fetch it with: python3 browser/scripts/fetch-fonts.py --extract"
-  exit 1
-fi
-cp -a "$ROOT/browser/bundle/fonts" "$RES/fonts"
-cp -a "$ROOT/browser/bundle/fontconfig" "$RES/fontconfig"
+# Font bundle + fontconfig. In SAILCHROME_R2_PACKAGE=1 mode we strip the ~2 GB
+# fonts/ directory so LiteSail Desktop mounts the shared R2 7-group font bundle.
+if [ "$R2_PACKAGE" = "1" ]; then
+  echo "--> SAILCHROME_R2_PACKAGE=1: stripping bundled fonts/ (shared R2 font bundle used at runtime)"
+  if [ "$TARGET" = linux ] && [ -d "$ROOT/browser/bundle/fontconfig" ]; then
+    cp -a "$ROOT/browser/bundle/fontconfig" "$RES/fontconfig"
+  fi
+  # Root layout matches LiteSail Desktop extraction (no extra wrapper directory).
+  ( cd "$PKG" && tar -czf "$DIST/$ARCHIVE" . )
+else
+  if ! python3 "$ROOT/browser/scripts/fetch-fonts.py" --check; then
+    echo "!! browser/bundle/fonts/ is not the pinned font bundle."
+    echo "   Fetch it with: python3 browser/scripts/fetch-fonts.py --extract"
+    exit 1
+  fi
+  cp -a "$ROOT/browser/bundle/fonts" "$RES/fonts"
+  cp -a "$ROOT/browser/bundle/fontconfig" "$RES/fontconfig"
 
-# -y keeps symlinks as symlinks: a macOS framework is built from them, and
-# following them would store the framework twice and break its layout.
-( cd "$STAGE" && zip -qry "$DIST/$ARCHIVE" "$PREFIX" )
+  # -y keeps symlinks as symlinks: a macOS framework is built from them, and
+  # following them would store the framework twice and break its layout.
+  ( cd "$STAGE" && zip -qry "$DIST/$ARCHIVE" "$PREFIX" )
+fi
 ( cd "$DIST" && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256" )
 echo "--> $DIST/$ARCHIVE ($(du -h "$DIST/$ARCHIVE" | cut -f1))"
 

@@ -48,6 +48,11 @@ on:
         required: false
         default: false
         type: boolean
+      r2_package:
+        description: emit font-free .tar.gz archive for LiteSail R2 distribution
+        required: false
+        default: false
+        type: boolean
     secrets:
       toolchain_key:
         description: encrypts the toolchain artifact (windows and macos)
@@ -623,7 +628,10 @@ jobs:
           tar -C "$CAMOUWOLF_BUILD_DIR/chromium/src/out" --zstd -xf /mnt/camouwolf/out/out.tar.zst
       - name: Package
         # The fonts, fontconfig and version.json go in beside the binary, as
-        # for every build (scripts/release-camouwolf.sh).
+        # for every build (scripts/release-camouwolf.sh). When r2_package is
+        # true, fonts/ is stripped and a .tar.gz archive is written.
+        env:
+          SAILCHROME_R2_PACKAGE: ${{ inputs.r2_package && '1' || '0' }}
         run: python3 -m ci.run_build --target "${{ inputs.target }}" --arch "${{ inputs.arch }}" --package-only
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

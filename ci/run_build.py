@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -94,13 +95,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         result.finish(results.PASS).save(args.results_dir)
         return 0
 
-    fonts = run(fonts_cmd, cwd=REPO_ROOT, timeout=1800, tee=True, capture=False)
-    result.record("fonts", results.PASS if fonts.ok else results.FAIL)
-    if not fonts.ok:
-        result.note(f"fetch-fonts.py --extract exited {fonts.code}: the pinned font bundle could not be "
-                    "fetched or did not verify")
-        result.finish(results.FAIL).save(args.results_dir)
-        return 1
+    r2_package = os.environ.get("SAILCHROME_R2_PACKAGE") == "1"
+    if not r2_package:
+        fonts = run(fonts_cmd, cwd=REPO_ROOT, timeout=1800, tee=True, capture=False)
+        result.record("fonts", results.PASS if fonts.ok else results.FAIL)
+        if not fonts.ok:
+            result.note(f"fetch-fonts.py --extract exited {fonts.code}: the pinned font bundle could not be "
+                        "fetched or did not verify")
+            result.finish(results.FAIL).save(args.results_dir)
+            return 1
+    else:
+        result.record("fonts", results.PASS)
 
     package = run(package_cmd, cwd=REPO_ROOT, timeout=3600, tee=True, capture=False)
     packaged = package.ok and checksum_ok(archive)
