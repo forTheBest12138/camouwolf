@@ -41,7 +41,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  #include "base/strings/utf_string_conversions.h"
 +#include "base/synchronization/lock.h"
  #include "base/task/sequenced_task_runner.h"
-@@ -188,6 +195,198 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+@@ -188,6 +195,291 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
    return hr;
  }
  
@@ -237,6 +237,99 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +  return {{L"times new roman", L"Times"}};
 +}
 +
++// SAILCHROME: Windows's GetSystemFontFallback() does not list macOS/Linux
++// fonts (e.g. PingFang SC, Noto Sans CJK SC), so it often returns null or an
++// absent family for cross-OS CJK/Unicode text. Scan the bundled collection
++// directly so glyphs never render as tofu boxes.
++bool TrySailchromeBundledMapCharacters(
++    IDWriteFontCollection* collection,
++    const std::string& target_os,
++    const std::u16string& text,
++    const blink::mojom::DWriteFontStyle& font_style,
++    blink::mojom::MapCharactersResult* result) {
++  if (!collection || text.empty() || !result) {
++    return false;
++  }
++  auto try_family_index = [&](UINT32 idx) -> bool {
++    mswr::ComPtr<IDWriteFontFamily> family;
++    if (FAILED(collection->GetFontFamily(idx, &family))) {
++      return false;
++    }
++    mswr::ComPtr<IDWriteFont> candidate;
++    if (FAILED(family->GetFirstMatchingFont(
++            static_cast<DWRITE_FONT_WEIGHT>(font_style.font_weight),
++            static_cast<DWRITE_FONT_STRETCH>(font_style.font_stretch),
++            static_cast<DWRITE_FONT_STYLE>(font_style.font_slant),
++            &candidate)) ||
++        !candidate) {
++      return false;
++    }
++    uint32_t cp = text[0];
++    size_t cu = 1;
++    if (cp >= 0xD800u && cp <= 0xDBFFu && text.size() > 1 &&
++        text[1] >= 0xDC00u && text[1] <= 0xDFFFu) {
++      cp = 0x10000u + (((cp - 0xD800u) << 10) | (text[1] - 0xDC00u));
++      cu = 2;
++    }
++    BOOL has_char = FALSE;
++    if (FAILED(candidate->HasCharacter(cp, &has_char)) || !has_char) {
++      return false;
++    }
++    size_t mapped_len = cu;
++    while (mapped_len < text.size()) {
++      uint32_t next_cp = text[mapped_len];
++      size_t next_cu = 1;
++      if (next_cp >= 0xD800u && next_cp <= 0xDBFFu &&
++          mapped_len + 1 < text.size() && text[mapped_len + 1] >= 0xDC00u &&
++          text[mapped_len + 1] <= 0xDFFFu) {
++        next_cp = 0x10000u + (((next_cp - 0xD800u) << 10) |
++                              (text[mapped_len + 1] - 0xDC00u));
++        next_cu = 2;
++      }
++      BOOL next_has = FALSE;
++      if (FAILED(candidate->HasCharacter(next_cp, &next_has)) || !next_has) {
++        break;
++      }
++      mapped_len += next_cu;
++    }
++    mswr::ComPtr<IDWriteLocalizedStrings> fam_names;
++    std::u16string fam_name_u16;
++    if (SUCCEEDED(family->GetFamilyNames(&fam_names)) &&
++        fam_names->GetCount() > 0) {
++      UINT32 len = 0;
++      if (SUCCEEDED(fam_names->GetStringLength(0, &len))) {
++        std::vector<wchar_t> buf(len + 1);
++        if (SUCCEEDED(fam_names->GetString(0, buf.data(), len + 1))) {
++          fam_name_u16 = base::WideToUTF16(buf.data());
++        }
++      }
++    }
++    result->family_index = idx;
++    result->family_name = std::move(fam_name_u16);
++    result->mapped_length = static_cast<uint32_t>(mapped_len);
++    result->scale = 1.0f;
++    result->font_style->font_slant = candidate->GetStyle();
++    result->font_style->font_stretch = candidate->GetStretch();
++    result->font_style->font_weight = candidate->GetWeight();
++    return true;
++  };
++  for (const wchar_t* preferred : SailchromeFallbackFamilies(target_os)) {
++    UINT32 idx = UINT32_MAX;
++    BOOL exists = FALSE;
++    if (SUCCEEDED(collection->FindFamilyName(preferred, &idx, &exists)) &&
++        exists && try_family_index(idx)) {
++      return true;
++    }
++  }
++  const UINT32 total = collection->GetFontFamilyCount();
++  for (UINT32 idx = 0; idx < total; ++idx) {
++    if (try_family_index(idx)) {
++      return true;
++    }
++  }
++  return false;
++}
++
  }  // namespace
  
  DWriteFontProxyImpl::DWriteFontProxyImpl()
@@ -260,92 +353,27 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -470,6 +663,90 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -432,5 +715,11 @@ void DWriteFontProxyImpl::MapCharacters(
+ 
+   if (mapped_font == nullptr) {
++    if (using_bundled_fonts_ &&
++        TrySailchromeBundledMapCharacters(collection_.Get(), target_os_, text,
++                                          *font_style, result.get())) {
++      std::move(callback).Run(std::move(result));
++      return;
++    }
+     std::move(callback).Run(std::move(result));
+     return;
+   }
+@@ -470,6 +760,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
-+  // SAILCHROME: Windows's GetSystemFontFallback() does not list macOS/Linux
-+  // fonts (e.g. PingFang SC, Noto Sans CJK SC). Scan the bundled collection
-+  // directly so cross-OS CJK/Unicode text never renders as tofu boxes.
-+  if (using_bundled_fonts_ && !text.empty()) {
-+    auto try_family_index = [&](UINT32 idx) -> bool {
-+      mswr::ComPtr<IDWriteFontFamily> family;
-+      if (FAILED(collection_->GetFontFamily(idx, &family))) {
-+        return false;
-+      }
-+      mswr::ComPtr<IDWriteFont> candidate;
-+      if (FAILED(family->GetFirstMatchingFont(
-+              static_cast<DWRITE_FONT_WEIGHT>(font_style->font_weight),
-+              static_cast<DWRITE_FONT_STRETCH>(font_style->font_stretch),
-+              static_cast<DWRITE_FONT_STYLE>(font_style->font_slant),
-+              &candidate)) ||
-+          !candidate) {
-+        return false;
-+      }
-+      uint32_t cp = text[0];
-+      size_t cu = 1;
-+      if (cp >= 0xD800u && cp <= 0xDBFFu && text.size() > 1 &&
-+          text[1] >= 0xDC00u && text[1] <= 0xDFFFu) {
-+        cp = 0x10000u + (((cp - 0xD800u) << 10) | (text[1] - 0xDC00u));
-+        cu = 2;
-+      }
-+      BOOL has_char = FALSE;
-+      if (FAILED(candidate->HasCharacter(cp, &has_char)) || !has_char) {
-+        return false;
-+      }
-+      size_t mapped_len = cu;
-+      while (mapped_len < text.size()) {
-+        uint32_t next_cp = text[mapped_len];
-+        size_t next_cu = 1;
-+        if (next_cp >= 0xD800u && next_cp <= 0xDBFFu &&
-+            mapped_len + 1 < text.size() && text[mapped_len + 1] >= 0xDC00u &&
-+            text[mapped_len + 1] <= 0xDFFFu) {
-+          next_cp =
-+              0x10000u + (((next_cp - 0xD800u) << 10) | (text[mapped_len + 1] - 0xDC00u));
-+          next_cu = 2;
-+        }
-+        BOOL next_has = FALSE;
-+        if (FAILED(candidate->HasCharacter(next_cp, &next_has)) || !next_has) {
-+          break;
-+        }
-+        mapped_len += next_cu;
-+      }
-+      mswr::ComPtr<IDWriteLocalizedStrings> fam_names;
-+      std::u16string fam_name_u16;
-+      if (SUCCEEDED(family->GetFamilyNames(&fam_names)) &&
-+          fam_names->GetCount() > 0) {
-+        UINT32 len = 0;
-+        if (SUCCEEDED(fam_names->GetStringLength(0, &len))) {
-+          std::vector<wchar_t> buf(len + 1);
-+          if (SUCCEEDED(fam_names->GetString(0, buf.data(), len + 1))) {
-+            fam_name_u16 = base::WideToUTF16(buf.data());
-+          }
-+        }
-+      }
-+      result->family_index = idx;
-+      result->family_name = std::move(fam_name_u16);
-+      result->mapped_length = static_cast<uint32_t>(mapped_len);
-+      result->scale = 1.0f;
-+      result->font_style->font_slant = candidate->GetStyle();
-+      result->font_style->font_stretch = candidate->GetStretch();
-+      result->font_style->font_weight = candidate->GetWeight();
-+      std::move(callback).Run(std::move(result));
-+      return true;
-+    };
-+    for (const wchar_t* preferred : SailchromeFallbackFamilies(target_os_)) {
-+      UINT32 idx = UINT32_MAX;
-+      BOOL exists = FALSE;
-+      if (SUCCEEDED(collection_->FindFamilyName(preferred, &idx, &exists)) &&
-+          exists && try_family_index(idx)) {
-+        return;
-+      }
-+    }
-+    const UINT32 total = collection_->GetFontFamilyCount();
-+    for (UINT32 idx = 0; idx < total; ++idx) {
-+      if (try_family_index(idx)) {
-+        return;
-+      }
-+    }
++  if (using_bundled_fonts_ &&
++      TrySailchromeBundledMapCharacters(collection_.Get(), target_os_, text,
++                                        *font_style, result.get())) {
++    std::move(callback).Run(std::move(result));
++    return;
 +  }
 +
    // Could not find a matching family
