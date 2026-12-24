@@ -257,3 +257,8 @@
 # getClientCapabilities() and its two older questions answered as the host:
 # Linux's payment extension and Windows Hello, whatever the identity's OS.
 0061-webauthn-capabilities.patch
+
+# --- Complete 7-group font isolation (Win / macOS / Linux) --------------------
+# Load web fonts strictly from the target OS's 4 bundled groups in fonts/
+# (L/M/W/LM/LW/MW/LMW + groups.json), never leaking host system fonts.
+0062-sailchrome-font-isolation.patch

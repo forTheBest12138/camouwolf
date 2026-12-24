@@ -1,0 +1,1054 @@
+diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.h b/content/browser/renderer_host/dwrite_font_proxy_impl_win.h
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.h
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.h
+@@ -71,6 +71,9 @@ class CONTENT_EXPORT DWriteFontProxyImpl
+  private:
+   bool IsLastResortFallbackFont(uint32_t font_index);
+   bool direct_write_initialized_ = false;
++  // SAILCHROME: true when collection_ contains only the target OS's 4 bundled groups.
++  bool using_bundled_fonts_ = false;
++  std::string target_os_;
+   Microsoft::WRL::ComPtr<IDWriteFontCollection> collection_;
+   Microsoft::WRL::ComPtr<IDWriteFactory> factory_;
+   Microsoft::WRL::ComPtr<IDWriteFactory2> factory2_;
+diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+--- a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
++++ b/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+@@ -11,18 +11,26 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <memory>
+ #include <set>
+ #include <string>
+ #include <tuple>
+ #include <utility>
++#include <vector>
+ 
++#include "base/camouwolf_config.h"
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/i18n/case_conversion.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/synchronization/lock.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -188,6 +195,198 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+   return hr;
+ }
+ 
++// SAILCHROME: complete 7-group bundled font isolation on Windows.
++// Builds a pure IDWriteFontCollection containing ONLY the 4 target-OS font
++// groups (L/M/W/LM/LW/MW/LMW) without merging factory->GetSystemFontSet().
++// Browser UI continues using native host fonts.
++std::string SailchromeTargetOs() {
++  const base::CamouwolfConfig& cfg = base::CamouwolfConfig::Get();
++  if (!cfg.IsActive()) {
++    return std::string();
++  }
++  const auto platform = cfg.GetString("navigator.platform");
++  if (!platform) {
++    return std::string();
++  }
++  if (*platform == "Win32") {
++    return "win";
++  }
++  if (*platform == "MacIntel") {
++    return "mac";
++  }
++  if (platform->starts_with("Linux")) {
++    return "linux";
++  }
++  return std::string();
++}
++
++std::vector<const wchar_t*> SailchromeGroupsForTarget(
++    const std::string& target_os) {
++  if (target_os == "win") {
++    return {L"W", L"LW", L"MW", L"LMW"};
++  }
++  if (target_os == "mac") {
++    return {L"M", L"LM", L"MW", L"LMW"};
++  }
++  if (target_os == "linux") {
++    return {L"L", L"LM", L"LW", L"LMW"};
++  }
++  return {};
++}
++
++base::FilePath SailchromeResolveFontsDir() {
++  wchar_t env_buf[32768];
++  const DWORD env_len =
++      ::GetEnvironmentVariableW(L"SAILCHROME_FONTS_DIR", env_buf, 32768);
++  if (env_len > 0 && env_len < 32768) {
++    base::FilePath env_dir(env_buf);
++    if (base::PathExists(env_dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return env_dir;
++    }
++  }
++  base::FilePath exe_dir;
++  if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++    base::FilePath dir = exe_dir.Append(FILE_PATH_LITERAL("fonts"));
++    if (base::PathExists(dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return dir;
++    }
++  }
++  return base::FilePath();
++}
++
++bool SailchromeIsFontFile(const base::FilePath& path) {
++  const std::string ext = base::WideToUTF8(path.Extension());
++  return base::EqualsCaseInsensitiveASCII(ext, ".ttf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".ttc") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otc");
++}
++
++struct SailchromeBundledCache {
++  base::Lock lock;
++  std::string target_os;
++  mswr::ComPtr<IDWriteFontCollection> collection;
++};
++
++SailchromeBundledCache& GetSailchromeBundledCache() {
++  static base::NoDestructor<SailchromeBundledCache> cache;
++  return *cache;
++}
++
++mswr::ComPtr<IDWriteFontCollection> GetOrCreateBundledFontCollection(
++    mswr::ComPtr<IDWriteFactory3>& factory,
++    const std::string& target_os) {
++  if (target_os.empty()) {
++    return nullptr;
++  }
++  auto& cache = GetSailchromeBundledCache();
++  base::AutoLock lock(cache.lock);
++  if (cache.collection && cache.target_os == target_os) {
++    return cache.collection;
++  }
++  const base::FilePath fonts_dir = SailchromeResolveFontsDir();
++  if (fonts_dir.empty()) {
++    return nullptr;
++  }
++  mswr::ComPtr<IDWriteFontSetBuilder> font_set_builder;
++  if (FAILED(factory->CreateFontSetBuilder(&font_set_builder))) {
++    return nullptr;
++  }
++  size_t added_faces = 0;
++  for (const wchar_t* group : SailchromeGroupsForTarget(target_os)) {
++    const base::FilePath group_dir = fonts_dir.Append(group);
++    if (!base::DirectoryExists(group_dir)) {
++      continue;
++    }
++    base::FileEnumerator enumerator(group_dir, true,
++                                    base::FileEnumerator::FILES);
++    for (base::FilePath path = enumerator.Next(); !path.empty();
++         path = enumerator.Next()) {
++      if (!SailchromeIsFontFile(path)) {
++        continue;
++      }
++      mswr::ComPtr<IDWriteFontFile> font_file;
++      if (FAILED(factory->CreateFontFileReference(path.value().c_str(), nullptr,
++                                                  &font_file))) {
++        continue;
++      }
++      BOOL supported = FALSE;
++      DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
++      UINT32 n_fonts = 0;
++      if (FAILED(font_file->Analyze(&supported, &file_type, nullptr,
++                                    &n_fonts)) ||
++          !supported) {
++        continue;
++      }
++      for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++        mswr::ComPtr<IDWriteFontFaceReference> font_face;
++        if (FAILED(factory->CreateFontFaceReference(
++                font_file.Get(), font_index, DWRITE_FONT_SIMULATIONS_NONE,
++                &font_face))) {
++          continue;
++        }
++        if (SUCCEEDED(font_set_builder->AddFontFaceReference(font_face.Get()))) {
++          ++added_faces;
++        }
++      }
++    }
++  }
++  if (!added_faces) {
++    return nullptr;
++  }
++  mswr::ComPtr<IDWriteFontSet> font_set;
++  if (FAILED(font_set_builder->CreateFontSet(&font_set))) {
++    return nullptr;
++  }
++  mswr::ComPtr<IDWriteFontCollection1> collection1;
++  if (FAILED(factory->CreateFontCollectionFromFontSet(font_set.Get(),
++                                                      &collection1))) {
++    return nullptr;
++  }
++  mswr::ComPtr<IDWriteFontCollection> collection;
++  if (FAILED(collection1.As(&collection))) {
++    return nullptr;
++  }
++  cache.target_os = target_os;
++  cache.collection = collection;
++  return collection;
++}
++
++std::vector<const wchar_t*> SailchromeFallbackFamilies(
++    const std::string& target_os) {
++  if (target_os == "mac") {
++    return {L"PingFang SC",    L"Hiragino Sans GB", L"STHeiti",
++            L"Songti SC",      L"Apple Color Emoji", L"Helvetica Neue",
++            L"Helvetica",      L"Arial Unicode MS",  L"Lucida Grande"};
++  }
++  if (target_os == "linux") {
++    return {L"Noto Sans CJK SC", L"Noto Sans",       L"DejaVu Sans",
++            L"Liberation Sans",  L"Noto Color Emoji", L"Ubuntu"};
++  }
++  return {L"Segoe UI",        L"Microsoft YaHei", L"SimSun",
++          L"Segoe UI Emoji",  L"Segoe UI Symbol", L"Arial"};
++}
++
++std::vector<std::pair<const wchar_t*, const wchar_t*>> SailchromeAliases(
++    const std::string& target_os) {
++  if (target_os == "win") {
++    return {{L"helvetica", L"Arial"},
++            {L"times", L"Times New Roman"},
++            {L"courier", L"Courier New"}};
++  }
++  if (target_os == "linux") {
++    return {{L"arial", L"Liberation Sans"},
++            {L"helvetica", L"Liberation Sans"},
++            {L"times new roman", L"Liberation Serif"},
++            {L"times", L"Liberation Serif"},
++            {L"courier new", L"Liberation Mono"},
++            {L"courier", L"Liberation Mono"},
++            {L"verdana", L"DejaVu Sans"},
++            {L"georgia", L"DejaVu Serif"}};
++  }
++  return {{L"times new roman", L"Times"}};
++}
++
+ }  // namespace
+ 
+ DWriteFontProxyImpl::DWriteFontProxyImpl()
+@@ -225,8 +406,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
+     HRESULT hr = collection_->FindFamilyName(base::as_wcstr(family_name),
+                                              &index, &exists);
+     if (SUCCEEDED(hr) && exists &&
+         CheckRequiredStylesPresent(collection_.Get(), family_name, index)) {
+       family_index = index;
++    } else if (using_bundled_fonts_) {
++      const std::string lower = base::ToLowerASCII(base::UTF16ToUTF8(family_name));
++      for (const auto& [alias, target] : SailchromeAliases(target_os_)) {
++        if (lower == base::WideToUTF8(alias)) {
++          if (SUCCEEDED(collection_->FindFamilyName(target, &index, &exists)) &&
++              exists) {
++            family_index = index;
++            break;
++          }
++        }
++      }
+     }
+   }
+   std::move(callback).Run(family_index);
+@@ -470,6 +663,90 @@ void DWriteFontProxyImpl::MapCharacters(
+     return;
+   }
+ 
++  // SAILCHROME: Windows's GetSystemFontFallback() does not list macOS/Linux
++  // fonts (e.g. PingFang SC, Noto Sans CJK SC). Scan the bundled collection
++  // directly so cross-OS CJK/Unicode text never renders as tofu boxes.
++  if (using_bundled_fonts_ && !text.empty()) {
++    auto try_family_index = [&](UINT32 idx) -> bool {
++      mswr::ComPtr<IDWriteFontFamily> family;
++      if (FAILED(collection_->GetFontFamily(idx, &family))) {
++        return false;
++      }
++      mswr::ComPtr<IDWriteFont> candidate;
++      if (FAILED(family->GetFirstMatchingFont(
++              static_cast<DWRITE_FONT_WEIGHT>(font_style->font_weight),
++              static_cast<DWRITE_FONT_STRETCH>(font_style->font_stretch),
++              static_cast<DWRITE_FONT_STYLE>(font_style->font_slant),
++              &candidate)) ||
++          !candidate) {
++        return false;
++      }
++      uint32_t cp = text[0];
++      size_t cu = 1;
++      if (cp >= 0xD800u && cp <= 0xDBFFu && text.size() > 1 &&
++          text[1] >= 0xDC00u && text[1] <= 0xDFFFu) {
++        cp = 0x10000u + (((cp - 0xD800u) << 10) | (text[1] - 0xDC00u));
++        cu = 2;
++      }
++      BOOL has_char = FALSE;
++      if (FAILED(candidate->HasCharacter(cp, &has_char)) || !has_char) {
++        return false;
++      }
++      size_t mapped_len = cu;
++      while (mapped_len < text.size()) {
++        uint32_t next_cp = text[mapped_len];
++        size_t next_cu = 1;
++        if (next_cp >= 0xD800u && next_cp <= 0xDBFFu &&
++            mapped_len + 1 < text.size() && text[mapped_len + 1] >= 0xDC00u &&
++            text[mapped_len + 1] <= 0xDFFFu) {
++          next_cp =
++              0x10000u + (((next_cp - 0xD800u) << 10) | (text[mapped_len + 1] - 0xDC00u));
++          next_cu = 2;
++        }
++        BOOL next_has = FALSE;
++        if (FAILED(candidate->HasCharacter(next_cp, &next_has)) || !next_has) {
++          break;
++        }
++        mapped_len += next_cu;
++      }
++      mswr::ComPtr<IDWriteLocalizedStrings> fam_names;
++      std::u16string fam_name_u16;
++      if (SUCCEEDED(family->GetFamilyNames(&fam_names)) &&
++          fam_names->GetCount() > 0) {
++        UINT32 len = 0;
++        if (SUCCEEDED(fam_names->GetStringLength(0, &len))) {
++          std::vector<wchar_t> buf(len + 1);
++          if (SUCCEEDED(fam_names->GetString(0, buf.data(), len + 1))) {
++            fam_name_u16 = base::WideToUTF16(buf.data());
++          }
++        }
++      }
++      result->family_index = idx;
++      result->family_name = std::move(fam_name_u16);
++      result->mapped_length = static_cast<uint32_t>(mapped_len);
++      result->scale = 1.0f;
++      result->font_style->font_slant = candidate->GetStyle();
++      result->font_style->font_stretch = candidate->GetStretch();
++      result->font_style->font_weight = candidate->GetWeight();
++      std::move(callback).Run(std::move(result));
++      return true;
++    };
++    for (const wchar_t* preferred : SailchromeFallbackFamilies(target_os_)) {
++      UINT32 idx = UINT32_MAX;
++      BOOL exists = FALSE;
++      if (SUCCEEDED(collection_->FindFamilyName(preferred, &idx, &exists)) &&
++          exists && try_family_index(idx)) {
++        return;
++      }
++    }
++    const UINT32 total = collection_->GetFontFamilyCount();
++    for (UINT32 idx = 0; idx < total; ++idx) {
++      if (try_family_index(idx)) {
++        return;
++      }
++    }
++  }
++
+   // Could not find a matching family
+   CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
+   CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
+@@ -599,10 +869,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+   factory_.As<IDWriteFactory3>(&factory3_);
+   CHECK(factory3_, base::NotFatalUntil::M152);
+ 
+-  // Normally identical to factory_->GetSystemFontCollection() unless a
+-  // sideloaded font has been added using SideLoadFontForTesting().
+-  HRESULT hr = GetLocalFontCollection(factory3_, &collection_);
+-  CHECK(SUCCEEDED(hr), base::NotFatalUntil::M152);
++  // SAILCHROME: load only the target OS's 4 bundled groups when configured and
++  // groups.json is present; otherwise fall back to upstream system collection.
++  target_os_ = SailchromeTargetOs();
++  if (mswr::ComPtr<IDWriteFontCollection> bundled =
++          GetOrCreateBundledFontCollection(factory3_, target_os_)) {
++    collection_ = std::move(bundled);
++    using_bundled_fonts_ = true;
++  } else {
++    HRESULT hr = GetLocalFontCollection(factory3_, &collection_);
++    CHECK(SUCCEEDED(hr), base::NotFatalUntil::M152);
++  }
+ 
+   if (!collection_) {
+     return;
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
+--- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
++++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
+@@ -29,6 +29,7 @@
+ 
+ #import <AppKit/AppKit.h>
+ #import <CoreText/CoreText.h>
++#include <unicode/umachine.h>
+ 
+ #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+@@ -58,9 +59,21 @@ PLATFORM_EXPORT
+ base::apple::ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(
+     FontSelectionValue desired_weight,
+     FontSelectionValue desired_slant,
+     FontSelectionValue desired_width,
+     float size);
+ 
++// SAILCHROME: process-private bundled font isolation helpers for macOS.
++PLATFORM_EXPORT bool IsSailchromeBundledFontsEnabled();
++PLATFORM_EXPORT base::apple::ScopedCFTypeRef<CTFontRef>
++MatchSailchromeFallbackFont(UChar32 character,
++                            FontSelectionValue desired_weight,
++                            FontSelectionValue desired_slant,
++                            FontSelectionValue desired_width,
++                            float size,
++                            bool prefer_emoji);
++PLATFORM_EXPORT base::apple::ScopedCFTypeRef<CTFontRef>
++GetSailchromeLastResortFont(float size);
++
+ // Converts a blink::FontSelectionValue to the nearest AppKit font weight if
+ // possible, otherwise returns the default font weight.
+ int ToAppKitFontWeight(FontSelectionValue);
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+--- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+@@ -34,13 +34,20 @@
+ #import <Foundation/Foundation.h>
+ #import <math.h>
++#include <os/lock.h>
+ 
++#include <algorithm>
++#include <cctype>
+ #include <optional>
++#include <string>
++#include <unordered_map>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/apple/bridging.h"
+ #include "base/apple/foundation_util.h"
+ #include "base/apple/scoped_cftyperef.h"
+ #include "base/camouwolf_config.h"  // CAMOUWOLF
++#include "base/no_destructor.h"
+ #include "base/numerics/byte_conversions.h"
+ #include "third_party/blink/renderer/platform/fonts/font_cache.h"
+ #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
+@@ -548,10 +553,423 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
+   return nullptr;
+ }
+ 
++// SAILCHROME: process-private bundled font registry on macOS.
++// Uses CTFontManagerCreateFontDescriptorsFromURL without any global CoreText
++// registration so host /System/Library/Fonts can never collide or leak.
++std::string SailchromeLowerUtf8(const std::string& s) {
++  std::string out = s;
++  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++  return out;
++}
++
++std::string SailchromeCFStringToLowerUtf8(CFStringRef str) {
++  if (!str) {
++    return std::string();
++  }
++  NSString* ns = CFToNSPtrCast(str);
++  const char* utf8 = ns ? [ns UTF8String] : nullptr;
++  return utf8 ? SailchromeLowerUtf8(utf8) : std::string();
++}
++
++void CollectOpenTypeLocalizedFamilies(CTFontRef ct_font,
++                                      std::vector<std::string>* out_names) {
++  ScopedCFTypeRef<CFDataRef> name_table(
++      CTFontCopyTable(ct_font, kCTFontTableName, kCTFontTableOptionNoOptions));
++  if (!name_table) {
++    return;
++  }
++  base::span<const uint8_t> bytes = base::apple::CFDataToSpan(name_table.get());
++  if (bytes.size() < 6) {
++    return;
++  }
++  const uint16_t count = base::U16FromBigEndian(bytes.subspan<2, 2>());
++  const uint16_t storage_offset = base::U16FromBigEndian(bytes.subspan<4, 2>());
++  if (storage_offset > bytes.size()) {
++    return;
++  }
++  for (uint16_t i = 0; i < count; ++i) {
++    const size_t rec = 6u + static_cast<size_t>(i) * 12u;
++    if (rec + 12u > bytes.size()) {
++      break;
++    }
++    const auto read_u16_be = [&bytes](size_t pos) -> uint16_t {
++      return static_cast<uint16_t>((static_cast<uint16_t>(bytes[pos]) << 8) |
++                                   static_cast<uint16_t>(bytes[pos + 1u]));
++    };
++    const uint16_t platform_id = read_u16_be(rec);
++    const uint16_t name_id = read_u16_be(rec + 6u);
++    if ((platform_id != 3 && platform_id != 0) ||
++        (name_id != 1 && name_id != 16)) {
++      continue;
++    }
++    const uint16_t length = read_u16_be(rec + 8u);
++    const uint16_t offset = read_u16_be(rec + 10u);
++    const size_t start = static_cast<size_t>(storage_offset) + offset;
++    if (length == 0 || start + length > bytes.size()) {
++      continue;
++    }
++    base::span<const uint8_t> str_bytes = bytes.subspan(start, length);
++    ScopedCFTypeRef<CFStringRef> cf_name(CFStringCreateWithBytes(
++        kCFAllocatorDefault, str_bytes.data(),
++        static_cast<CFIndex>(str_bytes.size()), kCFStringEncodingUTF16BE,
++        false));
++    std::string lower = SailchromeCFStringToLowerUtf8(cf_name.get());
++    if (!lower.empty()) {
++      out_names->push_back(std::move(lower));
++    }
++  }
++}
++
++NSString* SailchromeResolveFontsDirMac() {
++  NSFileManager* fm = NSFileManager.defaultManager;
++  NSString* env_dir =
++      [NSProcessInfo.processInfo.environment objectForKey:@"SAILCHROME_FONTS_DIR"];
++  if (env_dir.length > 0 &&
++      [fm fileExistsAtPath:[env_dir stringByAppendingPathComponent:@"groups.json"]]) {
++    return env_dir;
++  }
++  // Walk up from bundlePath to the outermost .app because renderer helpers live
++  // inside Frameworks/.../Helpers/...app.
++  NSString* path = NSBundle.mainBundle.bundlePath;
++  NSString* outer_app = nil;
++  while (path.length > 1) {
++    if ([path.pathExtension isEqualToString:@"app"]) {
++      outer_app = path;
++    }
++    NSString* parent = path.stringByDeletingLastPathComponent;
++    if ([parent isEqualToString:path]) {
++      break;
++    }
++    path = parent;
++  }
++  if (outer_app) {
++    NSString* res_fonts =
++        [outer_app stringByAppendingPathComponent:@"Contents/Resources/fonts"];
++    if ([fm fileExistsAtPath:
++              [res_fonts stringByAppendingPathComponent:@"groups.json"]]) {
++      return res_fonts;
++    }
++  }
++  return nil;
++}
++
++class SailchromeBundledFonts {
++ public:
++  struct Face {
++    ScopedCFTypeRef<CTFontDescriptorRef> descriptor;
++    CTFontSymbolicTraits traits = 0;
++    int css_weight = 400;
++    std::string family_lower;
++    std::string ps_lower;
++    mutable os_unfair_lock charset_lock = OS_UNFAIR_LOCK_INIT;
++    mutable ScopedCFTypeRef<CFCharacterSetRef> charset;
++  };
++
++  static const SailchromeBundledFonts& Get() {
++    static base::NoDestructor<SailchromeBundledFonts> instance;
++    return *instance;
++  }
++
++  bool enabled() const { return enabled_; }
++  const std::string& target_os() const { return target_os_; }
++
++  ScopedCFTypeRef<CTFontRef> MatchFamily(const std::string& lower_name,
++                                         CTFontSymbolicTraits desired_traits,
++                                         int desired_weight,
++                                         float size) const {
++    auto it = family_map_.find(lower_name);
++    if (it == family_map_.end()) {
++      for (const auto& [alias, target] : Aliases()) {
++        if (lower_name == alias) {
++          it = family_map_.find(target);
++          if (it != family_map_.end()) {
++            break;
++          }
++        }
++      }
++    }
++    if (it == family_map_.end() || it->second.empty()) {
++      return ScopedCFTypeRef<CTFontRef>(nullptr);
++    }
++    const Face* best = nullptr;
++    for (size_t idx : it->second) {
++      const Face& cand = faces_[idx];
++      if (!best || BetterChoiceCT(desired_traits, desired_weight, best->traits,
++                                  best->css_weight, cand.traits,
++                                  cand.css_weight)) {
++        best = &cand;
++      }
++    }
++    if (!best) {
++      return ScopedCFTypeRef<CTFontRef>(nullptr);
++    }
++    return ScopedCFTypeRef<CTFontRef>(
++        CTFontCreateWithFontDescriptor(best->descriptor.get(), size, nullptr));
++  }
++
++  ScopedCFTypeRef<CTFontRef> MatchUnique(const std::string& lower_name,
++                                         float size) const {
++    auto it = unique_map_.find(lower_name);
++    if (it == unique_map_.end()) {
++      return ScopedCFTypeRef<CTFontRef>(nullptr);
++    }
++    return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++        faces_[it->second].descriptor.get(), size, nullptr));
++  }
++
++  ScopedCFTypeRef<CTFontRef> MatchFallback(UChar32 character,
++                                           CTFontSymbolicTraits desired_traits,
++                                           int desired_weight,
++                                           float size,
++                                           bool prefer_emoji) const {
++    auto has_char = [character, size](const Face& face) -> bool {
++      os_unfair_lock_lock(&face.charset_lock);
++      if (!face.charset) {
++        ScopedCFTypeRef<CTFontRef> tmp(
++            CTFontCreateWithFontDescriptor(face.descriptor.get(), size, nullptr));
++        if (tmp) {
++          face.charset.reset(CTFontCopyCharacterSet(tmp.get()));
++        }
++      }
++      const bool present =
++          face.charset &&
++          CFCharacterSetIsLongCharacterMember(face.charset.get(), character);
++      os_unfair_lock_unlock(&face.charset_lock);
++      return present;
++    };
++    if (prefer_emoji) {
++      for (const char* emoji_fam : EmojiFamilies()) {
++        auto it = family_map_.find(emoji_fam);
++        if (it == family_map_.end()) {
++          continue;
++        }
++        for (size_t idx : it->second) {
++          if (has_char(faces_[idx])) {
++            return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++                faces_[idx].descriptor.get(), size, nullptr));
++          }
++        }
++      }
++    }
++    for (const char* pref : PreferredFallbackFamilies()) {
++      if (ScopedCFTypeRef<CTFontRef> f =
++              MatchFamily(pref, desired_traits, desired_weight, size)) {
++        ScopedCFTypeRef<CFCharacterSetRef> cs(CTFontCopyCharacterSet(f.get()));
++        if (cs && CFCharacterSetIsLongCharacterMember(cs.get(), character)) {
++          return f;
++        }
++      }
++    }
++    for (const Face& face : faces_) {
++      if (has_char(face)) {
++        return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++            face.descriptor.get(), size, nullptr));
++      }
++    }
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++
++  ScopedCFTypeRef<CTFontRef> LastResort(float size) const {
++    for (const char* fam : PreferredFallbackFamilies()) {
++      if (ScopedCFTypeRef<CTFontRef> f = MatchFamily(fam, 0, 400, size)) {
++        return f;
++      }
++    }
++    if (!faces_.empty()) {
++      return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++          faces_[0].descriptor.get(), size, nullptr));
++    }
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++
++ private:
++  friend class base::NoDestructor<SailchromeBundledFonts>;
++
++  SailchromeBundledFonts() {
++    const base::CamouwolfConfig& cfg = base::CamouwolfConfig::Get();
++    if (!cfg.IsActive()) {
++      return;
++    }
++    const auto platform = cfg.GetString("navigator.platform");
++    if (!platform) {
++      return;
++    }
++    NSArray<NSString*>* groups = nil;
++    if (*platform == "Win32") {
++      target_os_ = "win";
++      groups = @[ @"W", @"LW", @"MW", @"LMW" ];
++    } else if (*platform == "MacIntel") {
++      target_os_ = "mac";
++      groups = @[ @"M", @"LM", @"MW", @"LMW" ];
++    } else if (platform->starts_with("Linux")) {
++      target_os_ = "linux";
++      groups = @[ @"L", @"LM", @"LW", @"LMW" ];
++    } else {
++      return;
++    }
++    NSString* fonts_dir = SailchromeResolveFontsDirMac();
++    if (!fonts_dir) {
++      return;
++    }
++    NSFileManager* fm = NSFileManager.defaultManager;
++    NSSet<NSString*>* exts = [NSSet setWithObjects:@"ttf", @"otf", @"ttc", @"otc", nil];
++    for (NSString* group in groups) {
++      NSString* group_dir = [fonts_dir stringByAppendingPathComponent:group];
++      NSDirectoryEnumerator<NSString*>* enumerator =
++          [fm enumeratorAtPath:group_dir];
++      for (NSString* rel in enumerator) {
++        if (![exts containsObject:rel.pathExtension.lowercaseString]) {
++          continue;
++        }
++        NSString* full_path = [group_dir stringByAppendingPathComponent:rel];
++        NSURL* url = [NSURL fileURLWithPath:full_path];
++        ScopedCFTypeRef<CFArrayRef> descs(
++            CTFontManagerCreateFontDescriptorsFromURL(NSToCFPtrCast(url)));
++        if (!descs) {
++          continue;
++        }
++        const CFIndex count = CFArrayGetCount(descs.get());
++        for (CFIndex i = 0; i < count; ++i) {
++          CTFontDescriptorRef desc = CFCast<CTFontDescriptorRef>(
++              CFArrayGetValueAtIndex(descs.get(), i));
++          if (!desc) {
++            continue;
++          }
++          ScopedCFTypeRef<CTFontRef> ct_font(
++              CTFontCreateWithFontDescriptor(desc, 16.0, nullptr));
++          if (!ct_font) {
++            continue;
++          }
++          Face face;
++          face.descriptor.reset(desc, base::scoped_policy::RETAIN);
++          face.traits = CTFontGetSymbolicTraits(ct_font.get());
++          if (auto os2_w = Os2WeightFromCTFont(ct_font.get())) {
++            face.css_weight = *os2_w;
++          } else {
++            ScopedCFTypeRef<CFDictionaryRef> tr(CTFontCopyTraits(ct_font.get()));
++            if (NSDictionary* d = CFToNSPtrCast(tr.get())) {
++              if (NSNumber* w = ObjCCast<NSNumber>(
++                      d[CFToNSPtrCast(kCTFontWeightTrait)])) {
++                face.css_weight = ToCssFontWeight(w.floatValue);
++              }
++            }
++          }
++          ScopedCFTypeRef<CFStringRef> fam(CTFontCopyFamilyName(ct_font.get()));
++          ScopedCFTypeRef<CFStringRef> ps(CTFontCopyPostScriptName(ct_font.get()));
++          ScopedCFTypeRef<CFStringRef> full(CTFontCopyFullName(ct_font.get()));
++          face.family_lower = SailchromeCFStringToLowerUtf8(fam.get());
++          face.ps_lower = SailchromeCFStringToLowerUtf8(ps.get());
++          std::string full_lower = SailchromeCFStringToLowerUtf8(full.get());
++          const size_t idx = faces_.size();
++          if (!face.family_lower.empty()) {
++            family_map_[face.family_lower].push_back(idx);
++          }
++          std::vector<std::string> localized;
++          CollectOpenTypeLocalizedFamilies(ct_font.get(), &localized);
++          for (const std::string& loc_fam : localized) {
++            if (loc_fam != face.family_lower) {
++              family_map_[loc_fam].push_back(idx);
++            }
++          }
++          if (!face.ps_lower.empty()) {
++            unique_map_.emplace(face.ps_lower, idx);
++          }
++          if (!full_lower.empty()) {
++            unique_map_.emplace(std::move(full_lower), idx);
++          }
++          faces_.push_back(std::move(face));
++        }
++      }
++    }
++    enabled_ = !faces_.empty();
++  }
++
++  std::vector<std::pair<const char*, const char*>> Aliases() const {
++    if (target_os_ == "win") {
++      return {{"helvetica", "arial"},
++              {"times", "times new roman"},
++              {"courier", "courier new"}};
++    }
++    if (target_os_ == "linux") {
++      return {{"arial", "liberation sans"},
++              {"helvetica", "liberation sans"},
++              {"times new roman", "liberation serif"},
++              {"times", "liberation serif"},
++              {"courier new", "liberation mono"},
++              {"courier", "liberation mono"},
++              {"verdana", "dejavu sans"},
++              {"georgia", "dejavu serif"}};
++    }
++    return {{"times new roman", "times"}};
++  }
++
++  std::vector<const char*> EmojiFamilies() const {
++    if (target_os_ == "win") {
++      return {"segoe ui emoji", "segoe ui symbol"};
++    }
++    if (target_os_ == "linux") {
++      return {"noto color emoji"};
++    }
++    return {"apple color emoji"};
++  }
++
++  std::vector<const char*> PreferredFallbackFamilies() const {
++    if (target_os_ == "win") {
++      return {"segoe ui", "microsoft yahei", "simsun", "segoe ui emoji",
++              "arial"};
++    }
++    if (target_os_ == "linux") {
++      return {"noto sans cjk sc", "noto sans", "dejavu sans", "liberation sans",
++              "noto color emoji"};
++    }
++    return {"pingfang sc", "hiragino sans gb", "stheiti", "songti sc",
++            "apple color emoji", "helvetica neue", "helvetica", "times"};
++  }
++
++  bool enabled_ = false;
++  std::string target_os_;
++  std::vector<Face> faces_;
++  std::unordered_map<std::string, std::vector<size_t>> family_map_;
++  std::unordered_map<std::string, size_t> unique_map_;
++};
++
+ }  // namespace
+ 
++bool IsSailchromeBundledFontsEnabled() {
++  return SailchromeBundledFonts::Get().enabled();
++}
++
++ScopedCFTypeRef<CTFontRef> MatchSailchromeFallbackFont(
++    UChar32 character,
++    FontSelectionValue desired_weight,
++    FontSelectionValue desired_slant,
++    FontSelectionValue desired_width,
++    float size,
++    bool prefer_emoji) {
++  if (!SailchromeBundledFonts::Get().enabled()) {
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++  return SailchromeBundledFonts::Get().MatchFallback(
++      character,
++      ComputeDesiredTraits(desired_weight, desired_slant, desired_width),
++      desired_weight, size, prefer_emoji);
++}
++
++ScopedCFTypeRef<CTFontRef> GetSailchromeLastResortFont(float size) {
++  if (!SailchromeBundledFonts::Get().enabled()) {
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++  return SailchromeBundledFonts::Get().LastResort(size);
++}
++
+ ScopedCFTypeRef<CTFontRef> MatchUniqueFont(const AtomicString& unique_font_name,
+                                            float size) {
++  if (SailchromeBundledFonts::Get().enabled()) {
++    return SailchromeBundledFonts::Get().MatchUnique(
++        SailchromeLowerUtf8(unique_font_name.Utf8()), size);
++  }
+   // Note the header documentation: when matching, the system first searches for
+   // fonts with its value as their PostScript name, then falls back to searching
+   // for fonts with its value as their family name, and then falls back to
+@@ -645,6 +915,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
+                                              FontSelectionValue desired_slant,
+                                              FontSelectionValue desired_width,
+                                              float size) {
++  // SAILCHROME: resolve system-ui strictly from bundled registry when active.
++  if (SailchromeBundledFonts::Get().enabled()) {
++    const CTFontSymbolicTraits traits =
++        ComputeDesiredTraits(desired_weight, desired_slant, desired_width);
++    const std::string& target = SailchromeBundledFonts::Get().target_os();
++    if (target == "win") {
++      return SailchromeBundledFonts::Get().MatchFamily("segoe ui", traits,
++                                                       desired_weight, size);
++    }
++    if (target == "linux") {
++      if (auto f = SailchromeBundledFonts::Get().MatchFamily(
++              "ubuntu", traits, desired_weight, size)) {
++        return f;
++      }
++      return SailchromeBundledFonts::Get().MatchFamily("dejavu sans", traits,
++                                                       desired_weight, size);
++    }
++    if (auto f = SailchromeBundledFonts::Get().MatchFamily(
++            "helvetica neue", traits, desired_weight, size)) {
++      return f;
++    }
++    return SailchromeBundledFonts::Get().MatchFamily("helvetica", traits,
++                                                     desired_weight, size);
++  }
+   // CAMOUWOLF: resolve `system-ui` to the claimed platform's UI font when
+   // spoofing Windows or Linux on a macOS host.
+   if (const auto platform =
+@@ -731,6 +1016,20 @@ ScopedCFTypeRef<CTFontRef> MatchFontFamily(
+   CTFontSymbolicTraits desired_traits =
+       ComputeDesiredTraits(desired_weight, desired_slant, desired_width);
+ 
++  // SAILCHROME: strictly resolve from bundled registry; never hit host fonts.
++  if (SailchromeBundledFonts::Get().enabled()) {
++    const std::string lower = SailchromeLowerUtf8(desired_family_string.Utf8());
++    if (auto f = SailchromeBundledFonts::Get().MatchFamily(
++            lower, desired_traits, desired_weight, size)) {
++      return f;
++    }
++    if (auto u = SailchromeBundledFonts::Get().MatchUnique(lower, size)) {
++      return u;
++    }
++    FontCache::Get().MarkFontFamilyAsUnavailable(desired_family_string);
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++
+   // CoreText's API for retrieving all system fonts from desired family
+   // is working much slower than AppKits `availableMembersOfFontFamily`.
+   // Filed in Apple Feedback Assistant, FB13615032.
+@@ -815,6 +1111,15 @@ NSFont* MatchNSFontFamily(const AtomicString& desired_family_string,
+                           float size) {
+   DCHECK_NE(desired_family_string, FontCache::LegacySystemFontFamily());
+ 
++  if (SailchromeBundledFonts::Get().enabled()) {
++    const FontSelectionValue slant =
++        (desired_traits & NSItalicFontMask) ? kItalicSlopeValue
++                                            : kNormalSlopeValue;
++    ScopedCFTypeRef<CTFontRef> ct = MatchFontFamily(
++        desired_family_string, desired_weight, slant, kNormalWidthValue, size);
++    return ct ? CFToNSOwnershipCast(ct.release()) : nil;
++  }
++
+   NSString* desired_family = desired_family_string;
+   NSFontManager* font_manager = NSFontManager.sharedFontManager;
+ 
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+--- a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+@@ -347,7 +347,23 @@ const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
+     UChar32 character,
+     const SimpleFontData* font_data_to_substitute,
+     FontFallbackPriority fallback_priority) {
+-  if (IsEmojiPresentationEmoji(fallback_priority)) {
++  if (IsSailchromeBundledFontsEnabled()) {
++    ScopedCFTypeRef<CTFontRef> bundled = MatchSailchromeFallbackFont(
++        character, font_description.Weight(), font_description.Style(),
++        font_description.Stretch(), font_description.ComputedPixelSize(),
++        IsEmojiPresentationEmoji(fallback_priority));
++    if (!bundled) {
++      return nullptr;
++    }
++    const FontPlatformData* pd = FontPlatformDataFromCTFont(
++        bundled.get(), font_description.EffectiveFontSize(),
++        font_description.SpecifiedSize(), false, false,
++        font_description.TextRendering(), ResolvedFontFeatures(),
++        font_data_to_substitute->PlatformData().Orientation(),
++        font_description.FontOpticalSizing(), nullptr);
++    return pd ? FontDataFromFontPlatformData(pd) : nullptr;
++  }
++  if (IsEmojiPresentationEmoji(fallback_priority)) {
+     if (const SimpleFontData* emoji_font =
+             GetFontData(font_description, AtomicString(kColorEmojiFontMac))) {
+       return emoji_font;
+@@ -435,6 +448,20 @@ const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
+ 
+ const SimpleFontData* FontCache::GetLastResortFallbackFont(
+     const FontDescription& font_description) {
++  if (IsSailchromeBundledFontsEnabled()) {
++    ScopedCFTypeRef<CTFontRef> bundled =
++        GetSailchromeLastResortFont(font_description.ComputedPixelSize());
++    if (!bundled) {
++      return nullptr;
++    }
++    const FontPlatformData* pd = FontPlatformDataFromCTFont(
++        bundled.get(), font_description.EffectiveFontSize(),
++        font_description.SpecifiedSize(), false, false,
++        font_description.TextRendering(), ResolvedFontFeatures(),
++        FontOrientation::kHorizontal, font_description.FontOpticalSizing(),
++        nullptr);
++    return pd ? FontDataFromFontPlatformData(pd) : nullptr;
++  }
+   // FIXME: Would be even better to somehow get the user's default font here.
+   // For now we'll pick the default that the user would get without changing
+   // any prefs.
+diff --git a/ui/gfx/linux/fontconfig_util.cc b/ui/gfx/linux/fontconfig_util.cc
+--- a/ui/gfx/linux/fontconfig_util.cc
++++ b/ui/gfx/linux/fontconfig_util.cc
+@@ -6,11 +6,18 @@
+ 
+ #include <fontconfig/fontconfig.h>
+ 
++#include <cstdlib>
++#include <vector>
++
++#include "base/camouwolf_config.h"
+ #include "base/check_op.h"
+ #include "base/environment.h"
+ #include "base/feature_list.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
++#include "base/path_service.h"
+ #include "base/task/thread_pool.h"
+ #include "base/task/thread_pool/thread_pool_instance.h"
+ #include "ui/gfx/font_render_params.h"
+@@ -52,8 +58,58 @@ class COMPONENT_EXPORT(GFX) GlobalFontConfig {
+   GlobalFontConfig() {
+     // Environment variable FC_FONTATIONS=1 is required here to use Fontations,
+     // instead of FreeType, indexing in FontConfig. Calling setenv here can race
+     // with getenv in a multithreaded context. Therefore, the setenv is done in
+     // ContentMainRunnerImpl::Initialize() to ensure it is configured before any
+     // threads are created, avoiding the race between setenv and getenv.
+ 
++    // SAILCHROME: if FONTCONFIG_FILE is not set externally and groups.json
++    // exists beside the binary, initialize Fontconfig strictly from the
++    // target OS's 4 bundled groups instead of /usr/share/fonts.
++    const char* ext_fc = std::getenv("FONTCONFIG_FILE");
++    if ((!ext_fc || !*ext_fc) && base::CamouwolfConfig::Get().IsActive()) {
++      const auto platform =
++          base::CamouwolfConfig::Get().GetString("navigator.platform");
++      std::vector<const char*> groups;
++      if (platform == "Win32") {
++        groups = {"W", "LW", "MW", "LMW"};
++      } else if (platform == "MacIntel") {
++        groups = {"M", "LM", "MW", "LMW"};
++      } else if (platform && platform->starts_with("Linux")) {
++        groups = {"L", "LM", "LW", "LMW"};
++      }
++      base::FilePath fonts_dir;
++      if (const char* env_dir = std::getenv("SAILCHROME_FONTS_DIR")) {
++        base::FilePath p(env_dir);
++        if (base::PathExists(p.Append(FILE_PATH_LITERAL("groups.json")))) {
++          fonts_dir = p;
++        }
++      }
++      if (fonts_dir.empty()) {
++        base::FilePath exe_dir;
++        if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++          base::FilePath p = exe_dir.Append(FILE_PATH_LITERAL("fonts"));
++          if (base::PathExists(p.Append(FILE_PATH_LITERAL("groups.json")))) {
++            fonts_dir = p;
++          }
++        }
++      }
++      if (!groups.empty() && !fonts_dir.empty()) {
++        FcConfig* cfg = FcConfigCreate();
++        for (const char* group : groups) {
++          base::FilePath gd = fonts_dir.Append(group);
++          if (base::DirectoryExists(gd)) {
++            FcConfigAppFontAddDir(
++                cfg, reinterpret_cast<const FcChar8*>(gd.value().c_str()));
++          }
++        }
++        FcConfigBuildFonts(cfg);
++        FcConfigSetCurrent(cfg);
++        FcConfigReference(cfg);
++        fc_config_ = cfg;
++        FcBool result = FcConfigSetRescanInterval(fc_config_, 0);
++        DCHECK_EQ(result, FcTrue);
++        return;
++      }
++    }
++
+     // Without this call, the FontConfig library gets implicitly initialized
