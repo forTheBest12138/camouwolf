@@ -1,0 +1,170 @@
+name: Build Sailchrome & Upload to R2
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated targets (windows-x86_64,macos-arm64,macos-x86_64,linux-x86_64) or 'all'"
+        required: false
+        default: "windows-x86_64,macos-arm64"
+      major_version:
+        description: "Chromium major version (leave empty to read milestone from browser/upstream.sh)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      major: ${{ steps.plan.outputs.major }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        env:
+          RAW_TARGETS: ${{ inputs.targets }}
+          RAW_MAJOR: ${{ inputs.major_version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          CATALOG = {
+              "windows-x86_64": {"target": "windows", "arch": "x86_64", "r2_os": "win-x86_64", "json_key": "windows-x86_64", "suffix": "win.x86_64"},
+              "macos-arm64":    {"target": "macos",   "arch": "arm64",  "r2_os": "mac-aarch64", "json_key": "macos-aarch64", "suffix": "mac.arm64"},
+              "macos-x86_64":   {"target": "macos",   "arch": "x86_64", "r2_os": "mac-x86_64", "json_key": "macos-x86_64", "suffix": "mac.x86_64"},
+              "linux-x86_64":   {"target": "linux",   "arch": "x86_64", "r2_os": "lin-x86_64", "json_key": "linux-x86_64", "suffix": "lin.x86_64"},
+          }
+
+          raw = os.environ.get("RAW_TARGETS", "windows-x86_64,macos-arm64").strip()
+          if not raw or raw.lower() == "all":
+              selected = list(CATALOG.values())
+          else:
+              selected = []
+              for item in [t.strip() for t in raw.split(",") if t.strip()]:
+                  if item not in CATALOG:
+                      raise SystemExit(f"Unknown target {item!r}; allowed: {', '.join(CATALOG)}")
+                  selected.append(CATALOG[item])
+          if not selected:
+              raise SystemExit("No build targets selected")
+
+          major = os.environ.get("RAW_MAJOR", "").strip()
+          if not major:
+              text = Path("browser/upstream.sh").read_text(encoding="utf-8")
+              m = re.search(r"^milestone=(\d+)\s*$", text, re.M)
+              if not m:
+                  raise SystemExit("Cannot determine milestone from browser/upstream.sh")
+              major = m.group(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={json.dumps(selected, separators=(',', ':'))}\n")
+              out.write(f"major={major}\n")
+          print("Selected targets:", [s["json_key"] for s in selected])
+          print("Major version:", major)
+          PY
+
+  build-browser:
+    needs: plan
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/build-browser.yml
+    with:
+      target: ${{ matrix.target }}
+      arch: ${{ matrix.arch }}
+      ref: ${{ github.sha }}
+      reuse: false
+      r2_package: true
+    secrets:
+      toolchain_key: ${{ secrets.CAMOUWOLF_TOOLCHAIN_KEY }}
+
+  upload-r2:
+    needs: [plan, build-browser]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: CamouwolfBuilds-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Upload kernels & update kernels.json on R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BUCKET: f-browser-releases
+          MAJOR: ${{ needs.plan.outputs.major }}
+          MATRIX_JSON: ${{ needs.plan.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          ls -lh artifacts/
+
+          python3 - <<'PY'
+          import json, os, re, shutil, subprocess
+          from pathlib import Path
+
+          bucket = os.environ["BUCKET"]
+          major = os.environ["MAJOR"]
+          targets = json.loads(os.environ["MATRIX_JSON"])
+          artifacts = Path("artifacts")
+
+          uploaded = {}
+          for t in targets:
+              matches = sorted(artifacts.glob(f"*{t['suffix']}.tar.gz"))
+              if not matches:
+                  raise SystemExit(f"Missing archive for {t['json_key']} (*{t['suffix']}.tar.gz)")
+              src = matches[0]
+              fname = f"chrome-{major}-{t['r2_os']}.tar.gz"
+              dst = artifacts / fname
+              if src != dst:
+                  shutil.copy2(src, dst)
+              r2_key = f"kernels/chrome{major}/{fname}"
+              print(f"Uploading {dst} -> {bucket}/{r2_key}")
+              subprocess.run(
+                  ["npx", "-y", "wrangler@latest", "r2", "object", "put", f"{bucket}/{r2_key}", "--file", str(dst), "--remote"],
+                  check=True,
+              )
+              uploaded[t["json_key"]] = {"url": r2_key}
+
+          # Fetch existing kernels.json (preserve firefox and any other chrome platforms).
+          kjson = Path("kernels.json")
+          rc = subprocess.run(
+              ["npx", "-y", "wrangler@latest", "r2", "object", "get", f"{bucket}/kernels/kernels.json", "--file", str(kjson), "--remote"]
+          ).returncode
+          data = json.loads(kjson.read_text(encoding="utf-8")) if rc == 0 and kjson.is_file() else {}
+
+          chrome_map = data.get("chrome", {})
+          entry = chrome_map.get(f"chrome{major}", {})
+          entry.update(uploaded)
+          chrome_map[f"chrome{major}"] = entry
+
+          def sort_key(k):
+              m = re.search(r"(\d+)", k)
+              return int(m.group(1)) if m else 0
+
+          data["chrome"] = dict(sorted(chrome_map.items(), key=lambda kv: sort_key(kv[0]), reverse=True))
+          kjson.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(kjson.read_text(encoding="utf-8"))
+
+          subprocess.run(
+              ["npx", "-y", "wrangler@latest", "r2", "object", "put", f"{bucket}/kernels/kernels.json", "--file", str(kjson), "--content-type", "application/json", "--remote"],
+              check=True,
+          )
+          PY
