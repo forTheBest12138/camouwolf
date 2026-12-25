@@ -87,7 +87,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +base::FilePath SailchromeResolveFontsDir() {
 +  wchar_t env_buf[32768];
 +  const DWORD env_len =
-+      ::GetEnvironmentVariableW(L"SAILCHROME_FONTS_DIR", env_buf, 32768);
++      ::GetEnvironmentVariableW(L"LITESAIL_FONTS_DIR", env_buf, 32768);
 +  if (env_len > 0 && env_len < 32768) {
 +    base::FilePath env_dir(env_buf);
 +    if (base::PathExists(env_dir.Append(FILE_PATH_LITERAL("groups.json")))) {
@@ -535,7 +535,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +NSString* SailchromeResolveFontsDirMac() {
 +  NSFileManager* fm = NSFileManager.defaultManager;
 +  NSString* env_dir =
-+      [NSProcessInfo.processInfo.environment objectForKey:@"SAILCHROME_FONTS_DIR"];
++      [NSProcessInfo.processInfo.environment objectForKey:@"LITESAIL_FONTS_DIR"];
 +  if (env_dir.length > 0 &&
 +      [fm fileExistsAtPath:[env_dir stringByAppendingPathComponent:@"groups.json"]]) {
 +    return env_dir;
@@ -1049,7 +1049,7 @@ diff --git a/ui/gfx/linux/fontconfig_util.cc b/ui/gfx/linux/fontconfig_util.cc
 +        groups = {"L", "LM", "LW", "LMW"};
 +      }
 +      base::FilePath fonts_dir;
-+      if (const char* env_dir = std::getenv("SAILCHROME_FONTS_DIR")) {
++      if (const char* env_dir = std::getenv("LITESAIL_FONTS_DIR")) {
 +        base::FilePath p(env_dir);
 +        if (base::PathExists(p.Append(FILE_PATH_LITERAL("groups.json")))) {
 +          fonts_dir = p;
@@ -1084,3 +1084,643 @@ diff --git a/ui/gfx/linux/fontconfig_util.cc b/ui/gfx/linux/fontconfig_util.cc
 +    }
 +
      // Without this call, the FontConfig library gets implicitly initialized
+diff --git a/components/services/font_data/font_data_service_impl.h b/components/services/font_data/font_data_service_impl.h
+--- a/components/services/font_data/font_data_service_impl.h
++++ b/components/services/font_data/font_data_service_impl.h
+@@ -9,6 +9,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -153,6 +154,12 @@ class FontDataServiceImpl : public mojom::FontDataService {
+   // The default font manager in the browser that creates the SkTypeface. On
+   // Windows, this would be the DWrite font manager (SkFontMgr_DirectWrite).
+   sk_sp<SkFontMgr> font_manager_;
++#if BUILDFLAG(IS_WIN)
++  // SAILCHROME: true when font_manager_ wraps only the target OS's 4 bundled
++  // font groups instead of the host Windows system font collection.
++  bool using_bundled_fonts_ = false;
++  std::string target_os_;
++#endif  // BUILDFLAG(IS_WIN)
+ 
+   // Family names the font manager has no match for, see MatchFamily(). The
+   // font manager caches its matches but not its misses, and looking a missing
+diff --git a/components/services/font_data/font_data_service_impl.cc b/components/services/font_data/font_data_service_impl.cc
+--- a/components/services/font_data/font_data_service_impl.cc
++++ b/components/services/font_data/font_data_service_impl.cc
+@@ -5,7 +5,22 @@
+ #include "components/services/font_data/font_data_service_impl.h"
+ 
+ #if BUILDFLAG(IS_WIN)
++#include <dwrite_3.h>
+ #include <windows.h>
++#include <wrl/client.h>
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/camouwolf_config.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/path_service.h"
++#include "base/strings/string_util.h"
++#include "third_party/skia/include/ports/SkTypeface_win.h"
++#include "ui/gfx/win/direct_write.h"
+ #endif  // BUILDFLAG(IS_WIN)
+ 
+ #include <algorithm>
+@@ -92,6 +107,240 @@ constexpr SkFontStyle::Slant ConvertToFontStyle(mojom::TypefaceSlant slant) {
+   NOTREACHED();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++// SAILCHROME: complete 7-group bundled font isolation for Chromium 158's
++// Windows FontDataService pipeline. Builds a pure IDWriteFontCollection
++// containing ONLY the 4 target-OS font groups (L/M/W/LM/LW/MW/LMW) without
++// merging factory->GetSystemFontSet(). Browser UI continues using native
++// skia::DefaultFontMgr().
++std::string SailchromeTargetOs() {
++  const base::CamouwolfConfig& cfg = base::CamouwolfConfig::Get();
++  if (!cfg.IsActive()) {
++    return std::string();
++  }
++  const auto platform = cfg.GetString("navigator.platform");
++  if (!platform) {
++    return std::string();
++  }
++  if (*platform == "Win32") {
++    return "win";
++  }
++  if (*platform == "MacIntel") {
++    return "mac";
++  }
++  if (platform->starts_with("Linux")) {
++    return "linux";
++  }
++  return std::string();
++}
++
++std::vector<const wchar_t*> SailchromeGroupsForTarget(
++    const std::string& target_os) {
++  if (target_os == "win") {
++    return {L"W", L"LW", L"MW", L"LMW"};
++  }
++  if (target_os == "mac") {
++    return {L"M", L"LM", L"MW", L"LMW"};
++  }
++  if (target_os == "linux") {
++    return {L"L", L"LM", L"LW", L"LMW"};
++  }
++  return {};
++}
++
++base::FilePath SailchromeResolveFontsDir() {
++  wchar_t env_buf[32768];
++  const DWORD env_len =
++      ::GetEnvironmentVariableW(L"LITESAIL_FONTS_DIR", env_buf, 32768);
++  if (env_len > 0 && env_len < 32768) {
++    base::FilePath env_dir(env_buf);
++    if (base::PathExists(env_dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return env_dir;
++    }
++  }
++  base::FilePath exe_dir;
++  if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++    base::FilePath dir = exe_dir.Append(FILE_PATH_LITERAL("fonts"));
++    if (base::PathExists(dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return dir;
++    }
++  }
++  return base::FilePath();
++}
++
++bool SailchromeIsFontFile(const base::FilePath& path) {
++  const std::string ext = base::WideToUTF8(path.Extension());
++  return base::EqualsCaseInsensitiveASCII(ext, ".ttf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".ttc") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otc");
++}
++
++sk_sp<SkFontMgr> CreateSailchromeBundledFontManager(
++    const std::string& target_os) {
++  if (target_os.empty()) {
++    return nullptr;
++  }
++  const base::FilePath fonts_dir = SailchromeResolveFontsDir();
++  if (fonts_dir.empty()) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFactory> factory;
++  gfx::win::CreateDWriteFactory(&factory);
++  if (!factory) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFactory3> factory3;
++  if (FAILED(factory.As(&factory3)) || !factory3) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> font_set_builder;
++  if (FAILED(factory3->CreateFontSetBuilder(&font_set_builder))) {
++    return nullptr;
++  }
++  size_t added_faces = 0;
++  for (const wchar_t* group : SailchromeGroupsForTarget(target_os)) {
++    const base::FilePath group_dir = fonts_dir.Append(group);
++    if (!base::DirectoryExists(group_dir)) {
++      continue;
++    }
++    base::FileEnumerator enumerator(group_dir, true,
++                                    base::FileEnumerator::FILES);
++    for (base::FilePath path = enumerator.Next(); !path.empty();
++         path = enumerator.Next()) {
++      if (!SailchromeIsFontFile(path)) {
++        continue;
++      }
++      Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
++      if (FAILED(factory3->CreateFontFileReference(path.value().c_str(),
++                                                   nullptr, &font_file))) {
++        continue;
++      }
++      BOOL supported = FALSE;
++      DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
++      UINT32 n_fonts = 0;
++      if (FAILED(font_file->Analyze(&supported, &file_type, nullptr,
++                                    &n_fonts)) ||
++          !supported) {
++        continue;
++      }
++      for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> font_face;
++        if (FAILED(factory3->CreateFontFaceReference(
++                font_file.Get(), font_index, DWRITE_FONT_SIMULATIONS_NONE,
++                &font_face))) {
++          continue;
++        }
++        if (SUCCEEDED(font_set_builder->AddFontFaceReference(font_face.Get()))) {
++          ++added_faces;
++        }
++      }
++    }
++  }
++  if (!added_faces) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontSet> font_set;
++  if (FAILED(font_set_builder->CreateFontSet(&font_set))) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontCollection1> collection1;
++  if (FAILED(factory3->CreateFontCollectionFromFontSet(font_set.Get(),
++                                                       &collection1))) {
++    return nullptr;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
++  if (FAILED(collection1.As(&collection))) {
++    return nullptr;
++  }
++  return SkFontMgr_New_DirectWrite(factory.Get(), collection.Get());
++}
++
++std::vector<std::pair<const char*, const char*>> SailchromeAliases(
++    const std::string& target_os) {
++  if (target_os == "win") {
++    return {{"helvetica", "Arial"},
++            {"times", "Times New Roman"},
++            {"courier", "Courier New"}};
++  }
++  if (target_os == "linux") {
++    return {{"arial", "Liberation Sans"},
++            {"helvetica", "Liberation Sans"},
++            {"times new roman", "Liberation Serif"},
++            {"times", "Liberation Serif"},
++            {"courier new", "Liberation Mono"},
++            {"courier", "Liberation Mono"},
++            {"verdana", "DejaVu Sans"},
++            {"georgia", "DejaVu Serif"}};
++  }
++  return {{"times new roman", "Times"}};
++}
++
++std::vector<const char*> SailchromeFallbackFamilies(
++    const std::string& target_os) {
++  if (target_os == "mac") {
++    return {"PingFang SC",       "Hiragino Sans GB", "STHeiti",
++            "Songti SC",         "Apple Color Emoji", "Helvetica Neue",
++            "Helvetica",         "Arial Unicode MS",  "Lucida Grande"};
++  }
++  if (target_os == "linux") {
++    return {"Noto Sans CJK SC", "Noto Sans",       "DejaVu Sans",
++            "Liberation Sans",  "Noto Color Emoji", "Ubuntu"};
++  }
++  return {"Segoe UI",       "Microsoft YaHei", "SimSun",
++          "Segoe UI Emoji", "Segoe UI Symbol", "Arial"};
++}
++
++sk_sp<SkTypeface> MatchSailchromeBundledCharacter(
++    SkFontMgr* mgr,
++    const std::string& target_os,
++    const std::string& family_name,
++    const SkFontStyle& style,
++    int32_t character) {
++  if (!mgr) {
++    return nullptr;
++  }
++  auto has_glyph = [&](const sk_sp<SkTypeface>& face) {
++    return face && face->unicharToGlyph(character) != 0;
++  };
++  if (!family_name.empty()) {
++    sk_sp<SkTypeface> direct = mgr->matchFamilyStyle(family_name.c_str(), style);
++    if (has_glyph(direct)) {
++      return direct;
++    }
++    const std::string lower = base::ToLowerASCII(family_name);
++    for (const auto& [alias, target] : SailchromeAliases(target_os)) {
++      if (lower == alias) {
++        sk_sp<SkTypeface> aliased = mgr->matchFamilyStyle(target, style);
++        if (has_glyph(aliased)) {
++          return aliased;
++        }
++        break;
++      }
++    }
++  }
++  for (const char* preferred : SailchromeFallbackFamilies(target_os)) {
++    sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(preferred, style);
++    if (has_glyph(candidate)) {
++      return candidate;
++    }
++  }
++  const int count = mgr->countFamilies();
++  for (int i = 0; i < count; ++i) {
++    SkString name;
++    mgr->getFamilyName(i, &name);
++    if (name.isEmpty()) {
++      continue;
++    }
++    sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(name.c_str(), style);
++    if (has_glyph(candidate)) {
++      return candidate;
++    }
++  }
++  return nullptr;
++}
++#endif  // BUILDFLAG(IS_WIN)
++
+ }  // namespace
+ 
+ FontDataServiceImpl::MappedAsset::MappedAsset(
+@@ -105,6 +354,14 @@ FontDataServiceImpl::FontDataServiceImpl()
+     : font_manager_(skia::DefaultFontMgr()),
+       unmatched_families_(kUnmatchedFamilyCacheSize),
+       local_font_matcher_(LocalFontMatcher::Create()) {
++#if BUILDFLAG(IS_WIN)
++  target_os_ = SailchromeTargetOs();
++  if (sk_sp<SkFontMgr> bundled =
++          CreateSailchromeBundledFontManager(target_os_)) {
++    font_manager_ = std::move(bundled);
++    using_bundled_fonts_ = true;
++  }
++#endif  // BUILDFLAG(IS_WIN)
+   CHECK(font_manager_);
+ }
+ 
+@@ -191,6 +448,9 @@ bool FontDataServiceImpl::CheckMatchesRequiredStyle(
+     const std::string& requested_family_name,
+     const SkFontStyle& requested_style) {
+ #if BUILDFLAG(IS_WIN)
++  if (using_bundled_fonts_) {
++    return true;
++  }
+   static const std::string kFamiliesWithRequiredStyles[] = {
+       // The regular version of Gill Sans is actually in the Gill Sans MT
+       // family,
+@@ -309,6 +569,17 @@ FontDataServiceImpl::MatchResult FontDataServiceImpl::MatchFamily(
+ 
+   MatchResult result;
+   result.typeface = font_manager_->matchFamilyStyle(family_name.c_str(), style);
++#if BUILDFLAG(IS_WIN)
++  if (!result.typeface && using_bundled_fonts_) {
++    const std::string lower = base::ToLowerASCII(family_name);
++    for (const auto& [alias, target] : SailchromeAliases(target_os_)) {
++      if (lower == alias) {
++        result.typeface = font_manager_->matchFamilyStyle(target, style);
++        break;
++      }
++    }
++  }
++#endif  // BUILDFLAG(IS_WIN)
+   // SkFontMgr::matchFamilyStyle() returns the closest style of the family, so
+   // a null result means the family itself is unknown, whatever the style.
+   if (!result.typeface && cache_unmatched) {
+@@ -344,9 +615,22 @@ void FontDataServiceImpl::MatchFamilyNameCharacter(
+     bcp47s_array.push_back(bcp47.c_str());
+   }
+ 
+-  sk_sp<SkTypeface> typeface = font_manager_->matchFamilyStyleCharacter(
++  sk_sp<SkTypeface> typeface;
++#if BUILDFLAG(IS_WIN)
++  if (using_bundled_fonts_) {
++    typeface = MatchSailchromeBundledCharacter(font_manager_.get(), target_os_,
++                                               family_name, sk_font_style,
++                                               character);
++  } else {
++    typeface = font_manager_->matchFamilyStyleCharacter(
++        family_name.c_str(), sk_font_style, bcp47s_array.data(), bcp47s.size(),
++        character);
++  }
++#else
++  typeface = font_manager_->matchFamilyStyleCharacter(
+       family_name.c_str(), sk_font_style, bcp47s_array.data(), bcp47s.size(),
+       character);
++#endif  // BUILDFLAG(IS_WIN)
+ 
+   std::move(callback).Run(
+       CreateMatchFamilyNameResult(typeface, family_name, sk_font_style));
+@@ -381,8 +665,35 @@ void FontDataServiceImpl::LegacyMakeTypeface(
+   SkFontStyle sk_font_style(style->weight, style->width,
+                             ConvertToFontStyle(style->slant));
+ 
+-  sk_sp<SkTypeface> typeface = font_manager_->legacyMakeTypeface(
++  sk_sp<SkTypeface> typeface;
++#if BUILDFLAG(IS_WIN)
++  if (using_bundled_fonts_) {
++    if (family_name && !family_name->empty()) {
++      typeface = MatchFamily(*family_name, sk_font_style).typeface;
++    } else {
++      for (const char* preferred : SailchromeFallbackFamilies(target_os_)) {
++        typeface = font_manager_->matchFamilyStyle(preferred, sk_font_style);
++        if (typeface) {
++          break;
++        }
++      }
++      if (!typeface && font_manager_->countFamilies() > 0) {
++        SkString first_family;
++        font_manager_->getFamilyName(0, &first_family);
++        if (!first_family.isEmpty()) {
++          typeface = font_manager_->matchFamilyStyle(first_family.c_str(),
++                                                     sk_font_style);
++        }
++      }
++    }
++  } else {
++    typeface = font_manager_->legacyMakeTypeface(
++        family_name ? family_name->c_str() : nullptr, sk_font_style);
++  }
++#else
++  typeface = font_manager_->legacyMakeTypeface(
+       family_name ? family_name->c_str() : nullptr, sk_font_style);
++#endif  // BUILDFLAG(IS_WIN)
+ 
+   // CreateMatchFamilyNameResult uses `family_name` to check against a list of
+   // hard-coded family names so passing "" when `family_name` is `nullopt` is
+diff --git a/components/services/font_data/dwrite_local_font_matcher.cc b/components/services/font_data/dwrite_local_font_matcher.cc
+--- a/components/services/font_data/dwrite_local_font_matcher.cc
++++ b/components/services/font_data/dwrite_local_font_matcher.cc
+@@ -4,14 +4,153 @@
+ 
+ #include "components/services/font_data/dwrite_local_font_matcher.h"
+ 
+-#include <string>
++#include <windows.h>
+ 
++#include <string>
++#include <vector>
++
++#include "base/camouwolf_config.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/path_service.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "ui/gfx/win/direct_write.h"
+ 
+ namespace font_data_service {
+ 
++namespace {
++
++// SAILCHROME: isolate @font-face src:local() lookups to the target OS's 4
++// bundled font groups on Windows without touching GetSystemFontSet().
++std::string SailchromeLocalTargetOs() {
++  const base::CamouwolfConfig& cfg = base::CamouwolfConfig::Get();
++  if (!cfg.IsActive()) {
++    return std::string();
++  }
++  const auto platform = cfg.GetString("navigator.platform");
++  if (!platform) {
++    return std::string();
++  }
++  if (*platform == "Win32") {
++    return "win";
++  }
++  if (*platform == "MacIntel") {
++    return "mac";
++  }
++  if (platform->starts_with("Linux")) {
++    return "linux";
++  }
++  return std::string();
++}
++
++std::vector<const wchar_t*> SailchromeLocalGroupsForTarget(
++    const std::string& target_os) {
++  if (target_os == "win") {
++    return {L"W", L"LW", L"MW", L"LMW"};
++  }
++  if (target_os == "mac") {
++    return {L"M", L"LM", L"MW", L"LMW"};
++  }
++  if (target_os == "linux") {
++    return {L"L", L"LM", L"LW", L"LMW"};
++  }
++  return {};
++}
++
++base::FilePath SailchromeLocalFontsDir() {
++  wchar_t env_buf[32768];
++  const DWORD env_len =
++      ::GetEnvironmentVariableW(L"LITESAIL_FONTS_DIR", env_buf, 32768);
++  if (env_len > 0 && env_len < 32768) {
++    base::FilePath env_dir(env_buf);
++    if (base::PathExists(env_dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return env_dir;
++    }
++  }
++  base::FilePath exe_dir;
++  if (base::PathService::Get(base::DIR_EXE, &exe_dir)) {
++    base::FilePath dir = exe_dir.Append(FILE_PATH_LITERAL("fonts"));
++    if (base::PathExists(dir.Append(FILE_PATH_LITERAL("groups.json")))) {
++      return dir;
++    }
++  }
++  return base::FilePath();
++}
++
++bool SailchromeLocalIsFontFile(const base::FilePath& path) {
++  const std::string ext = base::WideToUTF8(path.Extension());
++  return base::EqualsCaseInsensitiveASCII(ext, ".ttf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otf") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".ttc") ||
++         base::EqualsCaseInsensitiveASCII(ext, ".otc");
++}
++
++bool BuildSailchromeBundledLocalFontSet(
++    const Microsoft::WRL::ComPtr<IDWriteFactory3>& factory3,
++    Microsoft::WRL::ComPtr<IDWriteFontSet>* out_font_set) {
++  const std::string target_os = SailchromeLocalTargetOs();
++  if (target_os.empty()) {
++    return false;
++  }
++  const base::FilePath fonts_dir = SailchromeLocalFontsDir();
++  if (fonts_dir.empty()) {
++    return false;
++  }
++  Microsoft::WRL::ComPtr<IDWriteFontSetBuilder> font_set_builder;
++  if (FAILED(factory3->CreateFontSetBuilder(&font_set_builder))) {
++    return false;
++  }
++  size_t added_faces = 0;
++  for (const wchar_t* group : SailchromeLocalGroupsForTarget(target_os)) {
++    const base::FilePath group_dir = fonts_dir.Append(group);
++    if (!base::DirectoryExists(group_dir)) {
++      continue;
++    }
++    base::FileEnumerator enumerator(group_dir, true,
++                                    base::FileEnumerator::FILES);
++    for (base::FilePath path = enumerator.Next(); !path.empty();
++         path = enumerator.Next()) {
++      if (!SailchromeLocalIsFontFile(path)) {
++        continue;
++      }
++      Microsoft::WRL::ComPtr<IDWriteFontFile> font_file;
++      if (FAILED(factory3->CreateFontFileReference(path.value().c_str(),
++                                                   nullptr, &font_file))) {
++        continue;
++      }
++      BOOL supported = FALSE;
++      DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
++      UINT32 n_fonts = 0;
++      if (FAILED(font_file->Analyze(&supported, &file_type, nullptr,
++                                    &n_fonts)) ||
++          !supported) {
++        continue;
++      }
++      for (UINT32 font_index = 0; font_index < n_fonts; ++font_index) {
++        Microsoft::WRL::ComPtr<IDWriteFontFaceReference> font_face;
++        if (FAILED(factory3->CreateFontFaceReference(
++                font_file.Get(), font_index, DWRITE_FONT_SIMULATIONS_NONE,
++                &font_face))) {
++          continue;
++        }
++        if (SUCCEEDED(font_set_builder->AddFontFaceReference(font_face.Get()))) {
++          ++added_faces;
++        }
++      }
++    }
++  }
++  if (!added_faces) {
++    return false;
++  }
++  return SUCCEEDED(font_set_builder->CreateFontSet(out_font_set)) &&
++         (*out_font_set != nullptr);
++}
++
++}  // namespace
++
+ DWriteLocalFontMatcher::DWriteLocalFontMatcher() = default;
+ 
+ DWriteLocalFontMatcher::~DWriteLocalFontMatcher() = default;
+@@ -141,6 +280,11 @@ void DWriteLocalFontMatcher::EnsureDirectWriteInitialized() {
+ 
+ void DWriteLocalFontMatcher::GetLocalFontSet(
+     const Microsoft::WRL::ComPtr<IDWriteFactory3>& factory3) {
++  // SAILCHROME: use only the target OS's 4 bundled groups when configured and
++  // groups.json is present; never fall through to GetSystemFontSet().
++  if (BuildSailchromeBundledLocalFontSet(factory3, &system_font_set_)) {
++    return;
++  }
+   const std::vector<base::FilePath>* sideloaded_fonts =
+       gfx::win::GetSideloadedFontsForTesting();  // IN-TEST
+   if (!sideloaded_fonts) {
+diff --git a/content/renderer/renderer_blink_platform_impl.cc b/content/renderer/renderer_blink_platform_impl.cc
+--- a/content/renderer/renderer_blink_platform_impl.cc
++++ b/content/renderer/renderer_blink_platform_impl.cc
+@@ -12,6 +12,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/camouwolf_config.h"  // CAMOUWOLF
+ #include "base/check_is_test.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+@@ -222,7 +223,10 @@ RendererBlinkPlatformImpl::RendererBlinkPlatformImpl(
+     // Create a FontDataManager if it's enabled, and if we're not in a
+     // single-process environment. In single process, the SkFontMgr is already
+     // installed by browser process code at this point.
+-    if (features::IsFontDataServiceEnabled() && sandboxEnabled()) {
++    // SAILCHROME: also route through FontDataService when --no-sandbox is
++    // passed so bundled 7-group font isolation cannot be bypassed on Windows.
++    if (features::IsFontDataServiceEnabled() &&
++        (sandboxEnabled() || base::CamouwolfConfig::Get().IsActive())) {
+       font_data_service::FontDataManager::CreateAndInitialize();
+     }
+ #endif
+diff --git a/content/browser/sandbox_parameters_mac.mm b/content/browser/sandbox_parameters_mac.mm
+--- a/content/browser/sandbox_parameters_mac.mm
++++ b/content/browser/sandbox_parameters_mac.mm
+@@ -6,6 +6,7 @@
+ 
+ #include <unistd.h>
+ 
++#include <cstdlib>
+ #include <optional>
+ 
+ #include "base/apple/bundle_locations.h"
+@@ -133,6 +134,26 @@ void SetupCommonSandboxParameters(
+   CHECK(
+       serializer->SetParameter(sandbox::policy::kParamBundlePath, bundle_path));
+ 
++  // SAILCHROME: dynamically allow the macOS renderer sandbox to read the
++  // realpath of LITESAIL_FONTS_DIR (or a symlinked Contents/Resources/fonts).
++  {
++    base::FilePath fonts_path;
++    if (const char* env_fonts = std::getenv("LITESAIL_FONTS_DIR");
++        env_fonts && *env_fonts) {
++      fonts_path = base::FilePath(env_fonts);
++    } else {
++      fonts_path =
++          base::apple::MainBundlePath().Append("Contents/Resources/fonts");
++    }
++    base::FilePath canonical_fonts =
++        sandbox::policy::GetCanonicalPath(fonts_path);
++    if (!canonical_fonts.empty() &&
++        base::DirectoryExists(canonical_fonts)) {
++      CHECK(serializer->SetParameter("LITESAIL_FONTS_DIR",
++                                     canonical_fonts.value()));
++    }
++  }
++
+   std::string bundle_id(base::apple::BaseBundleID());
+   DCHECK(!bundle_id.empty()) << "base::apple::OuterBundle is unset";
+   CHECK(serializer->SetParameter(sandbox::policy::kParamBundleId, bundle_id));
+diff --git a/sandbox/policy/mac/renderer.sb b/sandbox/policy/mac/renderer.sb
+--- a/sandbox/policy/mac/renderer.sb
++++ b/sandbox/policy/mac/renderer.sb
+@@ -51,6 +51,10 @@
+ ; Needed for Fonts.
+ (allow-font-access)
+ 
++; SAILCHROME: allow reading dynamic LITESAIL_FONTS_DIR or symlinked bundle fonts/.
++(if (param-defined? "LITESAIL_FONTS_DIR")
++  (allow file-read* (subpath (param "LITESAIL_FONTS_DIR"))))
++
+ ; Reads from /System.
+ (allow file-read-data
+   (path "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/AppExceptions.bundle/Exceptions.plist")

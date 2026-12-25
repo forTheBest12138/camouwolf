@@ -1,0 +1,19 @@
+diff --git a/sandbox/win/src/win_utils.cc b/sandbox/win/src/win_utils.cc
+--- a/sandbox/win/src/win_utils.cc
++++ b/sandbox/win/src/win_utils.cc
+@@ -173,7 +173,14 @@ std::wstring FilterEnvironment(
+   std::wstring_view curr(env);
+   while (!curr.empty()) {
+     std::wstring_view key = curr.substr(0, curr.find(L'='));
+-    if (std::find(to_keep.begin(), to_keep.end(), key) != to_keep.end()) {
++    // SAILCHROME: preserve Camouwolf/Sailchrome identity & font-dir env vars
++    // across Windows renderer sandbox environment filtering so sandboxed
++    // renderers receive LITESAIL_CONFIG without requiring --no-sandbox.
++    const bool keep_sailchrome =
++        key == L"LITESAIL_CONFIG" || key.starts_with(L"LITESAIL_CONFIG_") ||
++        key == L"LITESAIL_FONTS_DIR" || key == L"LITESAIL_UCRT_MATH";
++    if (keep_sailchrome ||
++        std::find(to_keep.begin(), to_keep.end(), key) != to_keep.end()) {
+       result.append(curr).push_back('\0');
+     }
+     UNSAFE_BUFFERS(env += curr.size() + 1);

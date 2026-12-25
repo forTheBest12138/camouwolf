@@ -79,6 +79,13 @@ third_party/blink/renderer/core/css/css_font_selector.cc
 third_party/blink/renderer/core/css/offscreen_font_selector.cc
 content/browser/renderer_host/dwrite_font_proxy_impl_win.h
 content/browser/renderer_host/dwrite_font_proxy_impl_win.cc
+components/services/font_data/font_data_service_impl.h
+components/services/font_data/font_data_service_impl.cc
+components/services/font_data/dwrite_local_font_matcher.cc
+content/renderer/renderer_blink_platform_impl.cc
+content/browser/sandbox_parameters_mac.mm
+sandbox/policy/mac/renderer.sb
+sandbox/win/src/win_utils.cc
 third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
 third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
 ui/gfx/linux/fontconfig_util.cc

@@ -5,7 +5,7 @@
 //
 // This is the Chromium twin of Camoufox's `MaskConfig.hpp`. The launcher
 // (the `camouwolf` package) serializes one JSON object of spoof keys and hands it to
-// the browser through the environment as CAMOU_CONFIG_1..N (chunked, because
+// the browser through the environment as LITESAIL_CONFIG_1..N (chunked, because
 // Windows caps a single environment variable at 32767 chars and a shell at
 // 2047). Every Chromium process — browser, renderer, GPU, utility — inherits
 // that environment at fork/spawn, so each one reconstructs the same identity
@@ -73,7 +73,7 @@ class BASE_EXPORT CamouwolfConfig {
   CamouwolfConfig& operator=(const CamouwolfConfig&) = delete;
   ~CamouwolfConfig();
 
-  // The process-wide instance. First call parses CAMOU_CONFIG_*. Under a
+  // The process-wide instance. First call parses LITESAIL_CONFIG_*. Under a
   // ScopedIdentity, the identity that scope names.
   static const CamouwolfConfig& Get();
 

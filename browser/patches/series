@@ -46,7 +46,7 @@
 # --- host libm parity --------------------------------------------------------
 # Windows resolves the geometry sin/cos/atan2 that content can read back to
 # ucrtbase; Linux resolves them to glibc, which disagrees by 1 ULP often enough
-# to be a readable "not really Windows" tell. Gated on CAMOUWOLF_UCRT_MATH.
+# to be a readable "not really Windows" tell. Gated on LITESAIL_UCRT_MATH.
 0018-ucrt-math.patch
 
 # --- per-OS web platform features --------------------------------------------
@@ -262,3 +262,8 @@
 # Load web fonts strictly from the target OS's 4 bundled groups in fonts/
 # (L/M/W/LM/LW/MW/LMW + groups.json), never leaking host system fonts.
 0062-sailchrome-font-isolation.patch
+
+# --- Windows renderer sandbox env passthrough ---------------------------------
+# Preserve LITESAIL_CONFIG / LITESAIL_CONFIG_* / LITESAIL_FONTS_DIR /
+# LITESAIL_UCRT_MATH across Windows renderer sandbox environment filtering.
+0063-win-sandbox-env-passthrough.patch

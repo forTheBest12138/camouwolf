@@ -47,7 +47,7 @@
 // there is nothing to correct there and correcting it would make Camouwolf differ
 // from real Chrome. Only the host-libm call sites belong here.
 //
-// Gated on the CAMOUWOLF_UCRT_MATH environment variable, which the launcher sets
+// Gated on the LITESAIL_UCRT_MATH environment variable, which the launcher sets
 // for Windows personas. An environment variable rather than CamouwolfConfig
 // because gfx needs the answer in every process (renderer, GPU, viz) and
 // before any config plumbing exists, and because the environment is inherited
@@ -66,7 +66,7 @@ namespace detail {
 inline int g_ucrt_math_mode = -1;
 
 inline int InitMode() {
-  const char* env = getenv("CAMOUWOLF_UCRT_MATH");
+  const char* env = getenv("LITESAIL_UCRT_MATH");
   int mode = (env && env[0] && env[0] != '0') ? 1 : 0;
   g_ucrt_math_mode = mode;
   return mode;

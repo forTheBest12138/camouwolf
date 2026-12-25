@@ -23,7 +23,7 @@ namespace base {
 
 namespace {
 
-// Reassemble CAMOU_CONFIG_1, CAMOU_CONFIG_2, ... in order and stop at the first
+// Reassemble LITESAIL_CONFIG_1, LITESAIL_CONFIG_2, ... in order and stop at the first
 // gap. The launcher chunks at 2047 chars on Windows and 32767 elsewhere; the
 // chunk boundary can fall mid-token, so the pieces are concatenated BEFORE
 // parsing rather than parsed individually.
@@ -31,7 +31,7 @@ std::string ReadChunkedConfig() {
   std::unique_ptr<Environment> env = Environment::Create();
   std::string joined;
   for (int index = 1;; ++index) {
-    const std::string name = StrCat({"CAMOU_CONFIG_", NumberToString(index)});
+    const std::string name = StrCat({"LITESAIL_CONFIG_", NumberToString(index)});
     std::optional<std::string> chunk = env->GetVar(name);
     if (!chunk.has_value()) {
       break;
@@ -40,7 +40,7 @@ std::string ReadChunkedConfig() {
   }
   if (joined.empty()) {
     // Single-variable fallback, for hand-driving the binary in a shell.
-    if (std::optional<std::string> whole = env->GetVar("CAMOU_CONFIG")) {
+    if (std::optional<std::string> whole = env->GetVar("LITESAIL_CONFIG")) {
       joined = whole.value();
     }
   }
@@ -82,7 +82,7 @@ CamouwolfConfig::CamouwolfConfig() {
     // Loud, once, on stderr. Silently degrading to "no config" would ship a
     // stock-Chromium fingerprint under a stealth launch, which is the single
     // worst failure mode this project has: it looks like it worked.
-    LOG(ERROR) << "CAMOU_CONFIG is not a valid JSON object — the launch will "
+    LOG(ERROR) << "LITESAIL_CONFIG is not a valid JSON object — the launch will "
                   "run with a STOCK Chromium fingerprint.";
     return;
   }
