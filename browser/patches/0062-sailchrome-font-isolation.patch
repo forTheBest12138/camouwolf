@@ -41,7 +41,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  #include "base/strings/utf_string_conversions.h"
 +#include "base/synchronization/lock.h"
  #include "base/task/sequenced_task_runner.h"
-@@ -188,6 +195,291 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+@@ -188,6 +195,293 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
    return hr;
  }
  
@@ -210,8 +210,10 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +            L"Helvetica",      L"Arial Unicode MS",  L"Lucida Grande"};
 +  }
 +  if (target_os == "linux") {
-+    return {L"Noto Sans CJK SC", L"Noto Sans",       L"DejaVu Sans",
-+            L"Liberation Sans",  L"Noto Color Emoji", L"Ubuntu"};
++    return {L"Noto Sans SC",    L"Noto Sans TC",     L"Noto Sans JP",
++            L"Noto Sans KR",    L"Noto Sans",        L"DejaVu Sans",
++            L"Liberation Sans", L"Twemoji Mozilla",  L"Noto Color Emoji",
++            L"Ubuntu",          L"Noto Sans CJK SC"};
 +  }
 +  return {L"Segoe UI",        L"Microsoft YaHei", L"SimSun",
 +          L"Segoe UI Emoji",  L"Segoe UI Symbol", L"Arial"};
@@ -333,7 +335,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  }  // namespace
  
  DWriteFontProxyImpl::DWriteFontProxyImpl()
-@@ -225,8 +406,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
+@@ -225,8 +408,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
      HRESULT hr = collection_->FindFamilyName(base::as_wcstr(family_name),
                                               &index, &exists);
      if (SUCCEEDED(hr) && exists &&
@@ -353,7 +355,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -432,5 +715,11 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -432,5 +717,11 @@ void DWriteFontProxyImpl::MapCharacters(
  
    if (mapped_font == nullptr) {
 +    if (using_bundled_fonts_ &&
@@ -365,7 +367,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      std::move(callback).Run(std::move(result));
      return;
    }
-@@ -470,6 +760,13 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -470,6 +762,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
@@ -379,7 +381,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
    // Could not find a matching family
    CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
    CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
-@@ -599,10 +869,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+@@ -599,10 +871,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
    factory_.As<IDWriteFactory3>(&factory3_);
    CHECK(factory3_, base::NotFatalUntil::M152);
  
@@ -459,7 +461,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +#include "third_party/blink/renderer/platform/allow_discouraged_type.h"
  #include "third_party/blink/renderer/platform/fonts/font_cache.h"
  #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
-@@ -548,10 +553,426 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
+@@ -548,10 +553,427 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
    return nullptr;
  }
  
@@ -820,7 +822,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +      return {"segoe ui emoji", "segoe ui symbol"};
 +    }
 +    if (target_os_ == "linux") {
-+      return {"noto color emoji"};
++      return {"twemoji mozilla", "noto color emoji"};
 +    }
 +    return {"apple color emoji"};
 +  }
@@ -831,8 +833,9 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +              "arial"};
 +    }
 +    if (target_os_ == "linux") {
-+      return {"noto sans cjk sc", "noto sans", "dejavu sans", "liberation sans",
-+              "noto color emoji"};
++      return {"noto sans sc", "noto sans tc", "noto sans jp", "noto sans kr",
++              "noto sans", "dejavu sans", "liberation sans",
++              "twemoji mozilla", "noto color emoji", "noto sans cjk sc"};
 +    }
 +    return {"pingfang sc", "hiragino sans gb", "stheiti", "songti sc",
 +            "apple color emoji", "helvetica neue", "helvetica", "times"};
@@ -886,7 +889,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // Note the header documentation: when matching, the system first searches for
    // fonts with its value as their PostScript name, then falls back to searching
    // for fonts with its value as their family name, and then falls back to
-@@ -645,6 +915,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
+@@ -645,6 +916,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
                                               FontSelectionValue desired_slant,
                                               FontSelectionValue desired_width,
                                               float size) {
@@ -917,7 +920,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // CAMOUWOLF: resolve `system-ui` to the claimed platform's UI font when
    // spoofing Windows or Linux on a macOS host.
    if (const auto platform =
-@@ -731,6 +1016,20 @@ ScopedCFTypeRef<CTFontRef> MatchFontFamily(
+@@ -731,6 +1017,20 @@ ScopedCFTypeRef<CTFontRef> MatchFontFamily(
    CTFontSymbolicTraits desired_traits =
        ComputeDesiredTraits(desired_weight, desired_slant, desired_width);
  
@@ -938,7 +941,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // CoreText's API for retrieving all system fonts from desired family
    // is working much slower than AppKits `availableMembersOfFontFamily`.
    // Filed in Apple Feedback Assistant, FB13615032.
-@@ -815,6 +1111,15 @@ NSFont* MatchNSFontFamily(const AtomicString& desired_family_string,
+@@ -815,6 +1112,15 @@ NSFont* MatchNSFontFamily(const AtomicString& desired_family_string,
                            float size) {
    DCHECK_NE(desired_family_string, FontCache::LegacySystemFontFamily());
  
