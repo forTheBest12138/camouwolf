@@ -1628,7 +1628,7 @@ diff --git a/components/services/font_data/dwrite_local_font_matcher.cc b/compon
 +  if (!added_faces) {
 +    return false;
 +  }
-+  return SUCCEEDED(font_set_builder->CreateFontSet(out_font_set)) &&
++  return SUCCEEDED(font_set_builder->CreateFontSet(out_font_set->ReleaseAndGetAddressOf())) &&
 +         (*out_font_set != nullptr);
 +}
 +
