@@ -41,7 +41,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  #include "base/strings/utf_string_conversions.h"
 +#include "base/synchronization/lock.h"
  #include "base/task/sequenced_task_runner.h"
-@@ -188,6 +195,293 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+@@ -188,6 +195,296 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
    return hr;
  }
  
@@ -205,18 +205,21 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +std::vector<const wchar_t*> SailchromeFallbackFamilies(
 +    const std::string& target_os) {
 +  if (target_os == "mac") {
-+    return {L"PingFang SC",    L"Hiragino Sans GB", L"STHeiti",
-+            L"Songti SC",      L"Apple Color Emoji", L"Helvetica Neue",
-+            L"Helvetica",      L"Arial Unicode MS",  L"Lucida Grande"};
++    return {L"PingFang SC",    L"Hiragino Sans GB",   L"Apple SD Gothic Neo",
++            L"STHeiti",        L"Songti SC",          L"Apple Color Emoji",
++            L"Apple Symbols",  L"Hiragino Sans",      L"Menlo",
++            L"Helvetica Neue", L"Helvetica",          L"Arial Unicode MS",
++            L"Lucida Grande"};
 +  }
 +  if (target_os == "linux") {
-+    return {L"Noto Sans SC",    L"Noto Sans TC",     L"Noto Sans JP",
-+            L"Noto Sans KR",    L"Noto Sans",        L"DejaVu Sans",
-+            L"Liberation Sans", L"Twemoji Mozilla",  L"Noto Color Emoji",
++    return {L"Noto Sans SC",    L"Noto Sans TC",      L"Noto Sans JP",
++            L"Noto Sans KR",    L"Noto Sans",         L"DejaVu Sans",
++            L"Liberation Sans", L"Noto Color Emoji",  L"Twemoji Mozilla",
 +            L"Ubuntu",          L"Noto Sans CJK SC"};
 +  }
-+  return {L"Segoe UI",        L"Microsoft YaHei", L"SimSun",
-+          L"Segoe UI Emoji",  L"Segoe UI Symbol", L"Arial"};
++  return {L"Segoe UI",       L"Microsoft YaHei", L"SimSun",
++          L"Malgun Gothic",  L"Yu Gothic UI",    L"Segoe UI Emoji",
++          L"Segoe UI Symbol", L"Arial"};
 +}
 +
 +std::vector<std::pair<const wchar_t*, const wchar_t*>> SailchromeAliases(
@@ -335,7 +338,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  }  // namespace
  
  DWriteFontProxyImpl::DWriteFontProxyImpl()
-@@ -225,8 +408,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
+@@ -225,8 +411,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
      HRESULT hr = collection_->FindFamilyName(base::as_wcstr(family_name),
                                               &index, &exists);
      if (SUCCEEDED(hr) && exists &&
@@ -355,7 +358,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -432,5 +717,11 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -432,5 +720,11 @@ void DWriteFontProxyImpl::MapCharacters(
  
    if (mapped_font == nullptr) {
 +    if (using_bundled_fonts_ &&
@@ -367,7 +370,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      std::move(callback).Run(std::move(result));
      return;
    }
-@@ -470,6 +762,13 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -470,6 +765,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
@@ -381,7 +384,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
    // Could not find a matching family
    CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
    CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
-@@ -599,10 +871,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+@@ -599,10 +874,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
    factory_.As<IDWriteFactory3>(&factory3_);
    CHECK(factory3_, base::NotFatalUntil::M152);
  
@@ -461,7 +464,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +#include "third_party/blink/renderer/platform/allow_discouraged_type.h"
  #include "third_party/blink/renderer/platform/fonts/font_cache.h"
  #include "third_party/blink/renderer/platform/fonts/font_selection_types.h"
-@@ -548,10 +553,427 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
+@@ -548,10 +553,507 @@ NSFont* MatchByPostscriptNameNS(const AtomicString& desired_family_string,
    return nullptr;
  }
  
@@ -665,22 +668,66 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +        }
 +      }
 +    }
-+    for (const char* pref : PreferredFallbackFamilies()) {
-+      if (ScopedCFTypeRef<CTFontRef> f =
-+              MatchFamily(pref, desired_traits, desired_weight, size)) {
-+        ScopedCFTypeRef<CFCharacterSetRef> cs(CTFontCopyCharacterSet(f.get()));
-+        if (cs && CFCharacterSetIsLongCharacterMember(cs.get(), character)) {
-+          return f;
++    // Fast O(1) cache lookup for previously resolved codepoints.
++    {
++      os_unfair_lock_lock(&char_cache_lock_);
++      auto cit = char_cache_.find(character);
++      if (cit != char_cache_.end()) {
++        const size_t cached_idx = cit->second;
++        os_unfair_lock_unlock(&char_cache_lock_);
++        if (cached_idx == kNoFontIndex) {
++          return ScopedCFTypeRef<CTFontRef>(nullptr);
++        }
++        const std::string& fam = faces_[cached_idx].family_lower;
++        if (!fam.empty()) {
++          if (ScopedCFTypeRef<CTFontRef> best =
++                  MatchFamily(fam, desired_traits, desired_weight, size)) {
++            return best;
++          }
++        }
++        return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++            faces_[cached_idx].descriptor.get(), size, nullptr));
++      }
++      os_unfair_lock_unlock(&char_cache_lock_);
++    }
++    auto cache_and_return = [this, character, desired_traits, desired_weight,
++                             size](size_t idx) -> ScopedCFTypeRef<CTFontRef> {
++      os_unfair_lock_lock(&char_cache_lock_);
++      char_cache_[character] = idx;
++      os_unfair_lock_unlock(&char_cache_lock_);
++      if (idx == kNoFontIndex) {
++        return ScopedCFTypeRef<CTFontRef>(nullptr);
++      }
++      const std::string& fam = faces_[idx].family_lower;
++      if (!fam.empty()) {
++        if (ScopedCFTypeRef<CTFontRef> best =
++                MatchFamily(fam, desired_traits, desired_weight, size)) {
++          return best;
 +        }
 +      }
-+    }
-+    for (const Face& face : faces_) {
-+      if (has_char(face)) {
-+        return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
-+            face.descriptor.get(), size, nullptr));
++      return ScopedCFTypeRef<CTFontRef>(CTFontCreateWithFontDescriptor(
++          faces_[idx].descriptor.get(), size, nullptr));
++    };
++    // Check preferred families using cached per-face CFCharacterSet (no
++    // repeated CTFontCopyCharacterSet calls per codepoint).
++    for (const char* pref : PreferredFallbackFamilies()) {
++      auto it = family_map_.find(pref);
++      if (it == family_map_.end() || it->second.empty()) {
++        continue;
++      }
++      const size_t rep_idx = it->second.front();
++      if (has_char(faces_[rep_idx])) {
++        return cache_and_return(rep_idx);
 +      }
 +    }
-+    return ScopedCFTypeRef<CTFontRef>(nullptr);
++    // Scan one representative Regular face per unique visible family,
++    // skipping hidden '.' system families such as .LastResort.
++    for (size_t idx : fallback_family_indices_) {
++      if (has_char(faces_[idx])) {
++        return cache_and_return(idx);
++      }
++    }
++    return cache_and_return(kNoFontIndex);
 +  }
 +
 +  ScopedCFTypeRef<CTFontRef> LastResort(float size) const {
@@ -796,6 +843,31 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +      }
 +    }
 +    enabled_ = !faces_.empty();
++    // Build deduplicated representative face list (one per unique visible
++    // family, preferring Regular weight and non-italic) for fast fallback
++    // scanning. Skip dot-prefixed hidden system families like .LastResort
++    // (whose cmap falsely claims coverage for every Unicode codepoint) and
++    // families already checked in PreferredFallbackFamilies().
++    std::unordered_map<std::string, bool> preferred_set;
++    for (const char* pref : PreferredFallbackFamilies()) {
++      preferred_set[pref] = true;
++    }
++    for (const auto& [fam, indices] : family_map_) {
++      if (fam.empty() || fam[0] == '.' || preferred_set.count(fam) ||
++          indices.empty()) {
++        continue;
++      }
++      size_t best_idx = indices.front();
++      for (size_t idx : indices) {
++        const Face& cur = faces_[best_idx];
++        const Face& cand = faces_[idx];
++        if (BetterChoiceCT(0, 400, cur.traits, cur.css_weight, cand.traits,
++                           cand.css_weight)) {
++          best_idx = idx;
++        }
++      }
++      fallback_family_indices_.push_back(best_idx);
++    }
 +  }
 +
 +  std::vector<std::pair<const char*, const char*>> Aliases() const {
@@ -822,25 +894,31 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +      return {"segoe ui emoji", "segoe ui symbol"};
 +    }
 +    if (target_os_ == "linux") {
-+      return {"twemoji mozilla", "noto color emoji"};
++      return {"noto color emoji", "twemoji mozilla"};
 +    }
 +    return {"apple color emoji"};
 +  }
 +
 +  std::vector<const char*> PreferredFallbackFamilies() const {
 +    if (target_os_ == "win") {
-+      return {"segoe ui", "microsoft yahei", "simsun", "segoe ui emoji",
-+              "arial"};
++      return {"segoe ui",      "microsoft yahei", "simsun",
++              "malgun gothic", "yu gothic ui",    "segoe ui emoji",
++              "segoe ui symbol", "arial"};
 +    }
 +    if (target_os_ == "linux") {
-+      return {"noto sans sc", "noto sans tc", "noto sans jp", "noto sans kr",
-+              "noto sans", "dejavu sans", "liberation sans",
-+              "twemoji mozilla", "noto color emoji", "noto sans cjk sc"};
++      return {"noto sans sc",    "noto sans tc",     "noto sans jp",
++              "noto sans kr",    "noto sans",        "dejavu sans",
++              "liberation sans", "noto color emoji", "twemoji mozilla",
++              "noto sans cjk sc"};
 +    }
-+    return {"pingfang sc", "hiragino sans gb", "stheiti", "songti sc",
-+            "apple color emoji", "helvetica neue", "helvetica", "times"};
++    return {"pingfang sc",      "hiragino sans gb", "apple sd gothic neo",
++            "stheiti",          "songti sc",        "apple color emoji",
++            "apple symbols",    "arial unicode ms", "hiragino sans",
++            "menlo",            "helvetica neue",   "helvetica",
++            "times"};
 +  }
 +
++  static constexpr size_t kNoFontIndex = static_cast<size_t>(-1);
 +  bool enabled_ = false;
 +  std::string target_os_;
 +  std::vector<Face> faces_
@@ -848,6 +926,11 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
 +  std::unordered_map<std::string, std::vector<size_t>> family_map_
 +      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
 +  std::unordered_map<std::string, size_t> unique_map_
++      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
++  std::vector<size_t> fallback_family_indices_
++      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
++  mutable os_unfair_lock char_cache_lock_ = OS_UNFAIR_LOCK_INIT;
++  mutable std::unordered_map<UChar32, size_t> char_cache_
 +      ALLOW_DISCOURAGED_TYPE("Process-wide bundled font registry");
 +};
 +
@@ -889,7 +972,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // Note the header documentation: when matching, the system first searches for
    // fonts with its value as their PostScript name, then falls back to searching
    // for fonts with its value as their family name, and then falls back to
-@@ -645,6 +916,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
+@@ -645,6 +996,30 @@ ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(FontSelectionValue desired_weight,
                                               FontSelectionValue desired_slant,
                                               FontSelectionValue desired_width,
                                               float size) {
@@ -920,7 +1003,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // CAMOUWOLF: resolve `system-ui` to the claimed platform's UI font when
    // spoofing Windows or Linux on a macOS host.
    if (const auto platform =
-@@ -731,6 +1017,20 @@ ScopedCFTypeRef<CTFontRef> MatchFontFamily(
+@@ -731,6 +1097,20 @@ ScopedCFTypeRef<CTFontRef> MatchFontFamily(
    CTFontSymbolicTraits desired_traits =
        ComputeDesiredTraits(desired_weight, desired_slant, desired_width);
  
@@ -941,7 +1024,7 @@ diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b
    // CoreText's API for retrieving all system fonts from desired family
    // is working much slower than AppKits `availableMembersOfFontFamily`.
    // Filed in Apple Feedback Assistant, FB13615032.
-@@ -815,6 +1112,15 @@ NSFont* MatchNSFontFamily(const AtomicString& desired_family_string,
+@@ -815,6 +1192,15 @@ NSFont* MatchNSFontFamily(const AtomicString& desired_family_string,
                            float size) {
    DCHECK_NE(desired_family_string, FontCache::LegacySystemFontFamily());
  
