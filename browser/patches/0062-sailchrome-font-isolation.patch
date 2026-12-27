@@ -1470,6 +1470,15 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
 +  auto has_glyph = [&](const sk_sp<SkTypeface>& face) {
 +    return face && face->unicharToGlyph(character) != 0;
 +  };
++  if (target_os == "linux" &&
++      SailchromeIsEmojiCodepoint(static_cast<uint32_t>(character))) {
++    for (const char* emoji_fam : {"Twemoji Mozilla", "Noto Color Emoji"}) {
++      sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(emoji_fam, style);
++      if (has_glyph(candidate)) {
++        return candidate;
++      }
++    }
++  }
 +  if (!family_name.empty()) {
 +    sk_sp<SkTypeface> direct = mgr->matchFamilyStyle(family_name.c_str(), style);
 +    if (has_glyph(direct)) {
@@ -1483,15 +1492,6 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
 +          return aliased;
 +        }
 +        break;
-+      }
-+    }
-+  }
-+  if (target_os == "linux" &&
-+      SailchromeIsEmojiCodepoint(static_cast<uint32_t>(character))) {
-+    for (const char* emoji_fam : {"Twemoji Mozilla", "Noto Color Emoji"}) {
-+      sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(emoji_fam, style);
-+      if (has_glyph(candidate)) {
-+        return candidate;
 +      }
 +    }
 +  }
