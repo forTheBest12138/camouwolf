@@ -41,7 +41,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  #include "base/strings/utf_string_conversions.h"
 +#include "base/synchronization/lock.h"
  #include "base/task/sequenced_task_runner.h"
-@@ -188,6 +195,296 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+@@ -188,6 +195,298 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
    return hr;
  }
  
@@ -315,7 +315,9 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +    result->scale = 1.0f;
 +    result->font_style->font_slant = candidate->GetStyle();
 +    result->font_style->font_stretch = candidate->GetStretch();
-+    result->font_style->font_weight = candidate->GetWeight();
++    result->font_style->font_weight = font_style.font_weight > 0
++                                          ? font_style.font_weight
++                                          : candidate->GetWeight();
 +    return true;
 +  };
 +  for (const wchar_t* preferred : SailchromeFallbackFamilies(target_os)) {
@@ -338,7 +340,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  }  // namespace
  
  DWriteFontProxyImpl::DWriteFontProxyImpl()
-@@ -225,8 +411,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
+@@ -225,8 +413,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
      HRESULT hr = collection_->FindFamilyName(base::as_wcstr(family_name),
                                               &index, &exists);
      if (SUCCEEDED(hr) && exists &&
@@ -358,7 +360,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -432,5 +720,11 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -432,5 +722,11 @@ void DWriteFontProxyImpl::MapCharacters(
  
    if (mapped_font == nullptr) {
 +    if (using_bundled_fonts_ &&
@@ -370,7 +372,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      std::move(callback).Run(std::move(result));
      return;
    }
-@@ -470,6 +765,13 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -470,6 +767,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
@@ -384,7 +386,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
    // Could not find a matching family
    CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
    CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
-@@ -599,10 +874,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+@@ -599,10 +876,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
    factory_.As<IDWriteFactory3>(&factory3_);
    CHECK(factory3_, base::NotFatalUntil::M152);
  
