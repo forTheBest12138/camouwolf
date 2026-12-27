@@ -41,7 +41,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  #include "base/strings/utf_string_conversions.h"
 +#include "base/synchronization/lock.h"
  #include "base/task/sequenced_task_runner.h"
-@@ -188,6 +195,298 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
+@@ -188,6 +195,318 @@ HRESULT GetLocalFontCollection(mswr::ComPtr<IDWriteFactory3>& factory,
    return hr;
  }
  
@@ -246,6 +246,11 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +// fonts (e.g. PingFang SC, Noto Sans CJK SC), so it often returns null or an
 +// absent family for cross-OS CJK/Unicode text. Scan the bundled collection
 +// directly so glyphs never render as tofu boxes.
++bool SailchromeIsEmojiCodepoint(uint32_t cp) {
++  return (cp >= 0x1F000u && cp <= 0x1FAFFu) || cp == 0x2764u ||
++         cp == 0x2728u || cp == 0x2B50u;
++}
++
 +bool TrySailchromeBundledMapCharacters(
 +    IDWriteFontCollection* collection,
 +    const std::string& target_os,
@@ -254,6 +259,11 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +    blink::mojom::MapCharactersResult* result) {
 +  if (!collection || text.empty() || !result) {
 +    return false;
++  }
++  uint32_t first_cp = text[0];
++  if (first_cp >= 0xD800u && first_cp <= 0xDBFFu && text.size() > 1 &&
++      text[1] >= 0xDC00u && text[1] <= 0xDFFFu) {
++    first_cp = 0x10000u + (((first_cp - 0xD800u) << 10) | (text[1] - 0xDC00u));
 +  }
 +  auto try_family_index = [&](UINT32 idx) -> bool {
 +    mswr::ComPtr<IDWriteFontFamily> family;
@@ -320,6 +330,16 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
 +                                          : candidate->GetWeight();
 +    return true;
 +  };
++  if (target_os == "linux" && SailchromeIsEmojiCodepoint(first_cp)) {
++    for (const wchar_t* emoji_fam : {L"Twemoji Mozilla", L"Noto Color Emoji"}) {
++      UINT32 idx = UINT32_MAX;
++      BOOL exists = FALSE;
++      if (SUCCEEDED(collection->FindFamilyName(emoji_fam, &idx, &exists)) &&
++          exists && try_family_index(idx)) {
++        return true;
++      }
++    }
++  }
 +  for (const wchar_t* preferred : SailchromeFallbackFamilies(target_os)) {
 +    UINT32 idx = UINT32_MAX;
 +    BOOL exists = FALSE;
@@ -340,7 +360,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
  }  // namespace
  
  DWriteFontProxyImpl::DWriteFontProxyImpl()
-@@ -225,8 +413,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
+@@ -225,8 +433,19 @@ void DWriteFontProxyImpl::FindFamily(const std::u16string& family_name,
      HRESULT hr = collection_->FindFamilyName(base::as_wcstr(family_name),
                                               &index, &exists);
      if (SUCCEEDED(hr) && exists &&
@@ -360,7 +380,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -432,5 +722,11 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -432,5 +742,11 @@ void DWriteFontProxyImpl::MapCharacters(
  
    if (mapped_font == nullptr) {
 +    if (using_bundled_fonts_ &&
@@ -372,7 +392,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      std::move(callback).Run(std::move(result));
      return;
    }
-@@ -470,6 +767,13 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -470,6 +787,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
@@ -386,7 +406,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
    // Could not find a matching family
    CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
    CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
-@@ -599,10 +876,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+@@ -599,10 +896,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
    factory_.As<IDWriteFactory3>(&factory3_);
    CHECK(factory3_, base::NotFatalUntil::M152);
  
@@ -1222,7 +1242,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
  #endif  // BUILDFLAG(IS_WIN)
  
  #include <algorithm>
-@@ -92,6 +107,241 @@ constexpr SkFontStyle::Slant ConvertToFontStyle(mojom::TypefaceSlant slant) {
+@@ -92,6 +107,256 @@ constexpr SkFontStyle::Slant ConvertToFontStyle(mojom::TypefaceSlant slant) {
    NOTREACHED();
  }
  
@@ -1395,6 +1415,11 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
 +  return {{"times new roman", "Times"}};
 +}
 +
++bool SailchromeIsEmojiCodepoint(uint32_t cp) {
++  return (cp >= 0x1F000u && cp <= 0x1FAFFu) || cp == 0x2764u ||
++         cp == 0x2728u || cp == 0x2B50u;
++}
++
 +std::vector<const char*> SailchromeFallbackFamilies(
 +    const std::string& target_os) {
 +  if (target_os == "mac") {
@@ -1403,9 +1428,10 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
 +            "Helvetica",         "Arial Unicode MS",  "Lucida Grande"};
 +  }
 +  if (target_os == "linux") {
-+    return {"Noto Sans CJK SC", "Noto Sans",        "DejaVu Sans",
-+            "Liberation Sans",  "Twemoji Mozilla",  "Noto Color Emoji",
-+            "Ubuntu"};
++    return {"Noto Sans SC",      "Noto Sans TC",     "Noto Sans JP",
++            "Noto Sans KR",      "Noto Sans CJK SC", "Noto Sans",
++            "DejaVu Sans",       "Liberation Sans",  "Twemoji Mozilla",
++            "Noto Color Emoji",  "Ubuntu"};
 +  }
 +  return {"Segoe UI",       "Microsoft YaHei", "SimSun",
 +          "Segoe UI Emoji", "Segoe UI Symbol", "Arial"};
@@ -1439,6 +1465,15 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
 +      }
 +    }
 +  }
++  if (target_os == "linux" &&
++      SailchromeIsEmojiCodepoint(static_cast<uint32_t>(character))) {
++    for (const char* emoji_fam : {"Twemoji Mozilla", "Noto Color Emoji"}) {
++      sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(emoji_fam, style);
++      if (has_glyph(candidate)) {
++        return candidate;
++      }
++    }
++  }
 +  for (const char* preferred : SailchromeFallbackFamilies(target_os)) {
 +    sk_sp<SkTypeface> candidate = mgr->matchFamilyStyle(preferred, style);
 +    if (has_glyph(candidate)) {
@@ -1464,7 +1499,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
  }  // namespace
  
  FontDataServiceImpl::MappedAsset::MappedAsset(
-@@ -105,6 +355,14 @@ FontDataServiceImpl::FontDataServiceImpl()
+@@ -105,6 +370,14 @@ FontDataServiceImpl::FontDataServiceImpl()
      : font_manager_(skia::DefaultFontMgr()),
        unmatched_families_(kUnmatchedFamilyCacheSize),
        local_font_matcher_(LocalFontMatcher::Create()) {
@@ -1479,7 +1514,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
    CHECK(font_manager_);
  }
  
-@@ -191,6 +449,9 @@ bool FontDataServiceImpl::CheckMatchesRequiredStyle(
+@@ -191,6 +464,9 @@ bool FontDataServiceImpl::CheckMatchesRequiredStyle(
      const std::string& requested_family_name,
      const SkFontStyle& requested_style) {
  #if BUILDFLAG(IS_WIN)
@@ -1489,7 +1524,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
    static const std::string kFamiliesWithRequiredStyles[] = {
        // The regular version of Gill Sans is actually in the Gill Sans MT
        // family,
-@@ -309,6 +570,17 @@ FontDataServiceImpl::MatchResult FontDataServiceImpl::MatchFamily(
+@@ -309,6 +585,17 @@ FontDataServiceImpl::MatchResult FontDataServiceImpl::MatchFamily(
  
    MatchResult result;
    result.typeface = font_manager_->matchFamilyStyle(family_name.c_str(), style);
@@ -1507,7 +1542,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
    // SkFontMgr::matchFamilyStyle() returns the closest style of the family, so
    // a null result means the family itself is unknown, whatever the style.
    if (!result.typeface && cache_unmatched) {
-@@ -344,9 +616,22 @@ void FontDataServiceImpl::MatchFamilyNameCharacter(
+@@ -344,9 +631,22 @@ void FontDataServiceImpl::MatchFamilyNameCharacter(
      bcp47s_array.push_back(bcp47.c_str());
    }
  
@@ -1531,7 +1566,7 @@ diff --git a/components/services/font_data/font_data_service_impl.cc b/component
  
    std::move(callback).Run(
        CreateMatchFamilyNameResult(typeface, family_name, sk_font_style));
-@@ -381,8 +666,35 @@ void FontDataServiceImpl::LegacyMakeTypeface(
+@@ -381,8 +681,35 @@ void FontDataServiceImpl::LegacyMakeTypeface(
    SkFontStyle sk_font_style(style->weight, style->width,
                              ConvertToFontStyle(style->slant));
  
