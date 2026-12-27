@@ -380,7 +380,28 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      }
    }
    std::move(callback).Run(family_index);
-@@ -432,5 +742,11 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -415,6 +725,20 @@ void DWriteFontProxyImpl::MapCharacters(
+   auto result = blink::mojom::MapCharactersResult::New(
+       UINT32_MAX, u"", text.length(), 0.0,
+       blink::mojom::DWriteFontStyle::New(DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL,
+                                          DWRITE_FONT_WEIGHT_NORMAL));
++  if (using_bundled_fonts_ && target_os_ == "linux" && !text.empty()) {
++    uint32_t first_cp = text[0];
++    if (first_cp >= 0xD800u && first_cp <= 0xDBFFu && text.size() > 1 &&
++        text[1] >= 0xDC00u && text[1] <= 0xDFFFu) {
++      first_cp =
++          0x10000u + (((first_cp - 0xD800u) << 10) | (text[1] - 0xDC00u));
++    }
++    if (SailchromeIsEmojiCodepoint(first_cp) &&
++        TrySailchromeBundledMapCharacters(collection_.Get(), target_os_, text,
++                                          *font_style, result.get())) {
++      std::move(callback).Run(std::move(result));
++      return;
++    }
++  }
+   if (FAILED(font_fallback_->MapCharacters(
+@@ -432,5 +770,11 @@ void DWriteFontProxyImpl::MapCharacters(
  
    if (mapped_font == nullptr) {
 +    if (using_bundled_fonts_ &&
@@ -392,7 +413,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
      std::move(callback).Run(std::move(result));
      return;
    }
-@@ -470,6 +787,13 @@ void DWriteFontProxyImpl::MapCharacters(
+@@ -470,6 +801,13 @@ void DWriteFontProxyImpl::MapCharacters(
      return;
    }
  
@@ -406,7 +427,7 @@ diff --git a/content/browser/renderer_host/dwrite_font_proxy_impl_win.cc b/conte
    // Could not find a matching family
    CHECK_EQ(result->family_index, UINT32_MAX, base::NotFatalUntil::M152);
    CHECK_GT(result->mapped_length, 0u, base::NotFatalUntil::M152);
-@@ -599,10 +896,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
+@@ -599,10 +910,17 @@ void DWriteFontProxyImpl::InitializeDirectWrite() {
    factory_.As<IDWriteFactory3>(&factory3_);
    CHECK(factory3_, base::NotFatalUntil::M152);
  
