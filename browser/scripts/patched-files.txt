@@ -280,3 +280,7 @@ content/browser/devtools/protocol/page_handler.cc
 
 # --- WebAuthn capabilities ----------------------------------------------------
 third_party/blink/renderer/modules/credentialmanagement/public_key_credential.cc
+
+# --- HTTP credential store bridge ---------------------------------------------
+components/password_manager/core/browser/password_store/BUILD.gn
+chrome/browser/password_manager/factories/password_store_backend_factory.cc

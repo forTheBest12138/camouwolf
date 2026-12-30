@@ -267,3 +267,9 @@
 # Preserve LITESAIL_CONFIG / LITESAIL_CONFIG_* / LITESAIL_FONTS_DIR /
 # LITESAIL_UCRT_MATH across Windows renderer sandbox environment filtering.
 0063-win-sandbox-env-passthrough.patch
+
+# --- HTTP credential store bridge ---------------------------------------------
+# When LITESAIL_CRED_API_URL is set, swap the Profile PasswordStoreBackend for
+# CamouwolfHttpPasswordStoreBackend (direct HTTP bypassing proxy, Bearer token
+# from LITESAIL_CRED_TOKEN). Unset keeps Chromium's default LoginDatabase backend.
+0064-http-password-store-backend.patch

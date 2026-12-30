@@ -1291,3 +1291,22 @@ changes no key, only answers. The host's answers are still computed, so each
 call costs what it does. The launcher claims `hybridTransport` off, because Web
 Bluetooth answers as a machine with no adapter (0019).
 `tests/native/test_webauthn_capabilities.py`.
+
+### 0064 — HTTP credential store bridge
+
+`chrome/browser/password_manager/factories/password_store_backend_factory.cc`,
+`components/password_manager/core/browser/password_store/BUILD.gn`, and the
+standalone addition files
+`browser/additions/camouwolfcred/camouwolf_http_password_store_backend.{h,cc}`.
+When `LITESAIL_CRED_API_URL` is set to an `http`/`https` URL, the profile
+`PasswordStoreBackend` is replaced with `CamouwolfHttpPasswordStoreBackend`,
+which delegates credential CRUD (`GET /credentials?origin=...&signon_realm=...`,
+`POST /credentials`, `PUT /credentials/{id}`, `DELETE /credentials/{id}`) over
+direct HTTP bypassing proxy settings (`ConfiguredProxyResolutionService::CreateDirect()`
+and `LOAD_BYPASS_PROXY`), sending `Authorization: Bearer <token>` when
+`LITESAIL_CRED_TOKEN` is set. `AccountPasswordStore` stays on stock
+`LoginDatabase` to avoid duplicate queries in `FormFetcherImpl`. Because only
+the storage backend is swapped, Chromium's native `PasswordAutofillAgent`,
+`SetAutofillValue` (`isTrusted: true`), and Save/Update password bubbles are
+reused unchanged. When `LITESAIL_CRED_API_URL` is unset or empty, default
+`LoginDatabase` behavior is unchanged.

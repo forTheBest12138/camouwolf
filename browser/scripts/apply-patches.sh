@@ -61,6 +61,11 @@ install_if_changed "$REPO/browser/additions/camouwolfucrt/camouwolf_ucrt_pow_tab
 install_if_changed "$REPO/browser/additions/camouwolfp2p/camouwolf_proxied_p2p.h" "$SRC/services/network/p2p/camouwolf_proxied_p2p.h"
 install_if_changed "$REPO/browser/additions/camouwolfp2p/camouwolf_proxied_p2p.cc" "$SRC/services/network/p2p/camouwolf_proxied_p2p.cc"
 
+# HTTP credential store bridge (patch 0064): optional PasswordStoreBackend
+# enabled via LITESAIL_CRED_API_URL / LITESAIL_CRED_TOKEN.
+install_if_changed "$REPO/browser/additions/camouwolfcred/camouwolf_http_password_store_backend.h" "$SRC/components/password_manager/core/browser/password_store/camouwolf_http_password_store_backend.h"
+install_if_changed "$REPO/browser/additions/camouwolfcred/camouwolf_http_password_store_backend.cc" "$SRC/components/password_manager/core/browser/password_store/camouwolf_http_password_store_backend.cc"
+
 # Another CPU's arithmetic in Skia and Opus (the cpu:identity patch): recorded
 # estimate tables and x86 builds of their AArch64 code, each laid out as the
 # library's own tree.
