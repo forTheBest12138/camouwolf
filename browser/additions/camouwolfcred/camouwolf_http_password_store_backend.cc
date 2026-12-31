@@ -1277,8 +1277,9 @@ void CamouwolfHttpPasswordStoreBackend::IoCore::SendUpdateLogin(
     FinishCurrentOp();
     return;
   }
+  const GURL url = BuildCredentialsUrl(remote_id);
   SendHttpRequest(
-      net::HttpRequestHeaders::kPutMethod, BuildCredentialsUrl(remote_id), body,
+      net::HttpRequestHeaders::kPutMethod, url, body,
       base::BindOnce(&IoCore::OnUpdateLoginResponse, base::Unretained(this),
                      std::move(cred), std::move(remote_id), std::move(reply)));
 }
@@ -1392,9 +1393,9 @@ void CamouwolfHttpPasswordStoreBackend::IoCore::SendRemoveLogin(
     StoredCredential cred,
     std::string remote_id,
     PasswordChangesOrErrorReply reply) {
+  const GURL url = BuildCredentialsUrl(remote_id);
   SendHttpRequest(
-      net::HttpRequestHeaders::kDeleteMethod, BuildCredentialsUrl(remote_id),
-      std::nullopt,
+      net::HttpRequestHeaders::kDeleteMethod, url, std::nullopt,
       base::BindOnce(&IoCore::OnRemoveLoginResponse, base::Unretained(this),
                      std::move(cred), std::move(remote_id), std::move(reply)));
 }
