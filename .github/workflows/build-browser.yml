@@ -594,6 +594,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: write # prune old out-* caches for this target
     steps:
       - name: The build finished
         if: needs.stage-16.outputs.finished != 'true'
@@ -624,6 +625,18 @@ jobs:
         with:
           path: /mnt/camouwolf/out/out.tar.zst
           key: ${{ steps.key.outputs.seed }}
+      - name: Prune older out/ caches for this target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: out-${{ inputs.target }}-${{ inputs.arch }}-
+        run: |
+          set -euo pipefail
+          # Keep only the newest cache entry for this target/arch prefix.
+          gh cache list --key "$PREFIX" --sort created_at --order desc --limit 100 --json id,key \
+            --jq '.[1:][] | .id' | while read -r id; do
+            echo "Deleting old cache $id ($PREFIX)"
+            gh cache delete "$id"
+          done
       - name: Restore out/
         run: |
           mkdir -p "$CAMOUWOLF_BUILD_DIR/chromium/src/out"

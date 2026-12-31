@@ -85,7 +85,7 @@ jobs:
     # The dispatched commit, exactly -- not whatever the branch is by the time a job checks out.
     permissions:
       contents: read
-      actions: read # tests.yml's build lookup
+      actions: write # tests.yml's build lookup and cache pruning
     uses: ./.github/workflows/tests.yml
     with:
       ref: ${{ github.sha }}
@@ -143,7 +143,7 @@ jobs:
       && needs.plan.outputs.matrix != '[]'
     permissions:
       contents: read
-      actions: read # build-browser.yml's lookup job, which a release skips
+      actions: write # build-browser.yml's lookup job and cache pruning
     strategy:
       # Every target builds to the end, so one release run reports every broken
       # target; publish-browser still needs all of them to succeed.

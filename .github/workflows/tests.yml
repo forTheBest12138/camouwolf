@@ -229,7 +229,7 @@ jobs:
     needs: [resolve, wrapper]
     permissions:
       contents: read
-      actions: read # the lookup of a finished build with the same inputs
+      actions: write # lookup of a finished build and cache pruning
     uses: ./.github/workflows/build-browser.yml
     with:
       target: linux
